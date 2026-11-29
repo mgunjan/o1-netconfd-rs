@@ -1,0 +1,82 @@
+module _3gpp-nr-nrm-ntn {
+  yang-version 1.1;
+  namespace "urn:3gpp:sa5:_3gpp-nr-nrm-ntn";
+  prefix ntn3gpp;
+
+  revision 2026-11-28 {
+    description "3GPP Rel-19/20 Non-Terrestrial Network (NTN) NRM for regenerative LEO/MEO/GEO/HAPS O-DU & gNB payloads.";
+  }
+
+  container ManagedElement {
+    list NTNFunction {
+      key "id";
+      leaf id {
+        type string;
+      }
+      container attributes {
+        leaf administrativeState {
+          type enumeration {
+            enum LOCKED;
+            enum UNLOCKED;
+            enum SHUTTINGDOWN;
+          }
+        }
+        leaf orbitType {
+          type enumeration {
+            enum LEO;
+            enum MEO;
+            enum GEO;
+            enum HAPS;
+          }
+        }
+        leaf payloadMode {
+          type enumeration {
+            enum TRANSPARENT;
+            enum REGENERATIVE_DU;
+            enum REGENERATIVE_GNB;
+          }
+        }
+        leaf beamFootprintMode {
+          type enumeration {
+            enum EARTH_FIXED;
+            enum QUASI_EARTH_FIXED;
+            enum MOVING;
+          }
+        }
+        leaf ephemerisEpoch {
+          type string;
+        }
+        leaf kOffsetMs {
+          type uint32;
+        }
+        leaf operationalState {
+          config false;
+          type enumeration {
+            enum ENABLED;
+            enum DISABLED;
+          }
+        }
+        leaf feederLinkState {
+          config false;
+          type enumeration {
+            enum AOS_CONNECTED;
+            enum LOS_BLACKOUT;
+            enum ISL_RELAY;
+          }
+        }
+        leaf rttMs {
+          config false;
+          type uint32;
+        }
+        leaf dopplerShiftHz {
+          config false;
+          type string;
+        }
+        leaf batterySocPct {
+          config false;
+          type uint32;
+        }
+      }
+    }
+  }
+}

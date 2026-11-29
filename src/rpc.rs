@@ -55,7 +55,10 @@ pub fn build_server_hello(session_id: u64) -> String {
              <capability>urn:ietf:params:xml:ns:yang:ietf-netconf-nmda?module=ietf-netconf-nmda&amp;revision=2019-01-07</capability>\
              <capability>urn:o-ran:sync:1.0?module=o-ran-sync&amp;revision=2024-07-15</capability>\
              <capability>urn:demo:o1:nrcelldu?module=demo-nrcelldu&amp;revision=2026-11-25</capability>\
+             <capability>urn:3gpp:sa5:_3gpp-nr-nrm-nrcelldu?module=_3gpp-nr-nrm-nrcelldu&amp;revision=2026-11-28</capability>\
              <capability>urn:3gpp:sa5:_3gpp-nr-nrm-nrcellcu?module=_3gpp-nr-nrm-nrcellcu&amp;revision=2026-11-27</capability>\
+             <capability>urn:3gpp:sa5:_3gpp-nr-nrm-ntn?module=_3gpp-nr-nrm-ntn&amp;revision=2026-11-28</capability>\
+             <capability>urn:3gpp:sa5:_3gpp-6g-nrm-isac?module=_3gpp-6g-nrm-isac&amp;revision=2026-11-28</capability>\
            </capabilities>\
            <session-id>{session_id}</session-id>\
          </hello>"
@@ -279,10 +282,26 @@ pub async fn handle_rpc_full(
                 }
             }
             if parsed.edits.is_empty() {
-                // Allow pure O-RAN WG4 M-Plane schema-validated edits (e.g., o-ran-sync) if inline_config_xml passed YANG 1.1 validation
                 if let Some(ref cfg_xml) = parsed.inline_config_xml {
-                    if cfg_xml.contains("urn:o-ran:sync:1.0") {
-                        return ok_outcome(wrap_ok());
+                    if !cfg_xml.trim().is_empty() {
+                        let meta = WriteMeta {
+                            tx_id: parsed.tx_id.clone(),
+                            traceparent: parsed.traceparent.clone(),
+                            writer_origin: parsed.writer_origin.unwrap_or(WriterOrigin::O1Client),
+                        };
+                        return match engine
+                            .edit_generic_xml_with_identity(
+                                target,
+                                cfg_xml,
+                                identity,
+                                session_id,
+                                meta,
+                            )
+                            .await
+                        {
+                            Ok(()) => ok_outcome(wrap_ok()),
+                            Err(e) => ok_outcome(wrap_err(e)),
+                        };
                     }
                 }
                 return ok_outcome(wrap_err(NetconfError::invalid_value(
@@ -524,36 +543,24 @@ struct ParsedRpc {
 
 #[derive(Debug)]
 struct PendingObjectEdit {
-    kind: ManagedFunctionKind,
-    id: Option<String>,
-    administrative_state: Option<String>,
-    gpu_accelerator_profile: Option<String>,
-    ai_rrm_policy_id: Option<String>,
+    edit: ObjectEdit,
+    has_explicit_id: bool,
 }
 
 impl PendingObjectEdit {
     fn new(kind: ManagedFunctionKind) -> Self {
+        let default_id = match kind {
+            ManagedFunctionKind::NRCellDU => "cell-1".to_string(),
+            _ => String::new(),
+        };
         Self {
-            kind,
-            id: None,
-            administrative_state: None,
-            gpu_accelerator_profile: None,
-            ai_rrm_policy_id: None,
+            edit: ObjectEdit::new(kind, default_id),
+            has_explicit_id: false,
         }
     }
 
     fn into_object_edit(self) -> ObjectEdit {
-        let default_id = match self.kind {
-            ManagedFunctionKind::NRCellDU => "cell-1".to_string(),
-            _ => String::new(),
-        };
-        ObjectEdit {
-            kind: self.kind,
-            id: self.id.unwrap_or(default_id),
-            administrative_state: self.administrative_state,
-            gpu_accelerator_profile: self.gpu_accelerator_profile,
-            ai_rrm_policy_id: self.ai_rrm_policy_id,
-        }
+        self.edit
     }
 }
 
@@ -563,6 +570,8 @@ fn parse_managed_kind(name: &str) -> Option<ManagedFunctionKind> {
         "NRCellCU" => Some(ManagedFunctionKind::NRCellCU),
         "GNBCUCPFunction" => Some(ManagedFunctionKind::GNBCUCPFunction),
         "GNBCUUPFunction" => Some(ManagedFunctionKind::GNBCUUPFunction),
+        "NTNFunction" => Some(ManagedFunctionKind::NTNFunction),
+        "ISACFunction" => Some(ManagedFunctionKind::ISACFunction),
         _ => None,
     }
 }
@@ -713,7 +722,8 @@ fn parse_rpc(xml: &str) -> ParsedRpc {
                 match stack.last().map(|s| s.as_str()) {
                     Some("id") => {
                         if let Some(ref mut ed) = current_edit {
-                            ed.id = Some(val);
+                            ed.edit.id = val;
+                            ed.has_explicit_id = true;
                         } else if matches!(
                             out.op.as_deref(),
                             Some("modify-subscription")
@@ -725,17 +735,62 @@ fn parse_rpc(xml: &str) -> ParsedRpc {
                     }
                     Some("administrativeState") => {
                         if let Some(ref mut ed) = current_edit {
-                            ed.administrative_state = Some(val);
+                            ed.edit.administrative_state = Some(val);
                         }
                     }
                     Some("gpuAcceleratorProfile") => {
                         if let Some(ref mut ed) = current_edit {
-                            ed.gpu_accelerator_profile = Some(val);
+                            ed.edit.gpu_accelerator_profile = Some(val);
                         }
                     }
                     Some("aiRrmPolicyId") => {
                         if let Some(ref mut ed) = current_edit {
-                            ed.ai_rrm_policy_id = Some(val);
+                            ed.edit.ai_rrm_policy_id = Some(val);
+                        }
+                    }
+                    Some("orbitType") => {
+                        if let Some(ref mut ed) = current_edit {
+                            ed.edit.orbit_type = Some(val);
+                        }
+                    }
+                    Some("payloadMode") => {
+                        if let Some(ref mut ed) = current_edit {
+                            ed.edit.payload_mode = Some(val);
+                        }
+                    }
+                    Some("beamFootprintMode") => {
+                        if let Some(ref mut ed) = current_edit {
+                            ed.edit.beam_footprint_mode = Some(val);
+                        }
+                    }
+                    Some("ephemerisEpoch") => {
+                        if let Some(ref mut ed) = current_edit {
+                            ed.edit.ephemeris_epoch = Some(val);
+                        }
+                    }
+                    Some("kOffsetMs") => {
+                        if let Some(ref mut ed) = current_edit {
+                            ed.edit.k_offset_ms = val.parse::<u32>().ok();
+                        }
+                    }
+                    Some("sensingMode") => {
+                        if let Some(ref mut ed) = current_edit {
+                            ed.edit.sensing_mode = Some(val);
+                        }
+                    }
+                    Some("sensingWaveform") => {
+                        if let Some(ref mut ed) = current_edit {
+                            ed.edit.sensing_waveform = Some(val);
+                        }
+                    }
+                    Some("sensingPrbBudgetPct") => {
+                        if let Some(ref mut ed) = current_edit {
+                            ed.edit.sensing_prb_budget_pct = val.parse::<u32>().ok();
+                        }
+                    }
+                    Some("privacyMaskId") => {
+                        if let Some(ref mut ed) = current_edit {
+                            ed.edit.privacy_mask_id = Some(val);
                         }
                     }
                     Some("datastore") => out.datastore = Some(val),

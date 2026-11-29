@@ -1,9 +1,16 @@
 [package]
 name = "o1-netconfd-rs"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
-description = "Memory-safe, crash-consistent Rust O-RAN O1 / M-Plane NETCONF server with RFC 6470/5277/7952 provenance, YANG 1.1, YANG-Push, mTLS/Call-Home/NACM, and NMDA southbound bus"
+authors = ["Milind Gunjan <milindgunjan@gmail.com>"]
+description = "Embeddable, crash-consistent Rust NETCONF / YANG-Push / NMDA / VES server & fleet simulator for O-RAN O1, GPU AI-RAN, 6G NTN, and 6G ISAC"
 license = "Apache-2.0"
+repository = "https://github.com/mgunjan/o1-netconfd-rs"
+homepage = "https://github.com/mgunjan/o1-netconfd-rs"
+documentation = "https://docs.rs/o1-netconfd-rs"
+readme = "README.md"
+keywords = ["netconf", "yang", "oran", "6g", "telecom"]
+categories = ["network-programming", "asynchronous", "simulation"]
 
 [features]
 default = []

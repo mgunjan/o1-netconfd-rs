@@ -1,0 +1,57 @@
+# Drop-in Kubernetes Sidecar for GPU AI-RAN (`O-CU` / `O-DU`), Regenerative NTN, or 6G ISAC Pods
+# Zero `/dev/shm` contention with NVIDIA Aerial CUDA IPC or DPDK hugepages.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: airan-odu-with-o1-sidecar
+  labels:
+    app: airan-odu
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: airan-odu
+  template:
+    metadata:
+      labels:
+        app: airan-odu
+    spec:
+      containers:
+        - name: o1-netconfd-rs
+          image: ghcr.io/mgunjan/o1-netconfd-rs:latest
+          args:
+            - "--listen=0.0.0.0:8831"
+            - "--tls-listen=0.0.0.0:6513"
+            - "--tls-cert=/run/spiffe/certs/svid.pem"
+            - "--tls-key=/run/spiffe/certs/svid_key.pem"
+            - "--tls-client-ca=/run/spiffe/certs/bundle.pem"
+            - "--state-file=/var/lib/o1/state.json"
+            - "--southbound-sock=/run/o1-bus/radio.sock"
+            - "--strict-persist-owner"
+          ports:
+            - name: netconf-ssh
+              containerPort: 8831
+            - name: netconf-mtls
+              containerPort: 6513
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "24Mi"
+            limits:
+              cpu: "250m"
+              memory: "64Mi"
+          volumeMounts:
+            - name: o1-state
+              mountPath: /var/lib/o1
+            - name: radio-bus
+              mountPath: /run/o1-bus
+            - name: spiffe-svid
+              mountPath: /run/spiffe/certs
+              readOnly: true
+      volumes:
+        - name: o1-state
+          emptyDir: {}
+        - name: radio-bus
+          emptyDir: {}
+        - name: spiffe-svid
+          emptyDir: {}

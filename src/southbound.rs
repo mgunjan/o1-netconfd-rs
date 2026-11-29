@@ -33,6 +33,22 @@ pub struct OperationalStateEntry {
     #[serde(default)]
     pub slices: Vec<SlicePmMetrics>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feeder_link_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doppler_shift_hz: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_soc_pct: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_targets: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range_resolution_cm: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub velocity_resolution_cms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensing_confidence_pct: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
 }
 
@@ -61,6 +77,36 @@ impl OperationalStateEntry {
         } else {
             Vec::new()
         };
+        let (feeder_link_state, rtt_ms, doppler_shift_hz, battery_soc_pct) =
+            if kind == ManagedFunctionKind::NTNFunction {
+                (
+                    Some(if unlocked {
+                        "AOS_CONNECTED".to_string()
+                    } else {
+                        "LOS_BLACKOUT".to_string()
+                    }),
+                    Some(if unlocked { 38 } else { 0 }),
+                    Some(if unlocked {
+                        "+41250.0".to_string()
+                    } else {
+                        "0.0".to_string()
+                    }),
+                    Some(88),
+                )
+            } else {
+                (None, None, None, None)
+            };
+        let (active_targets, range_resolution_cm, velocity_resolution_cms, sensing_confidence_pct) =
+            if kind == ManagedFunctionKind::ISACFunction {
+                (
+                    Some(if unlocked { 4 } else { 0 }),
+                    Some(35),
+                    Some(18),
+                    Some(if unlocked { 96 } else { 0 }),
+                )
+            } else {
+                (None, None, None, None)
+            };
         Self {
             kind,
             id: id.to_string(),
@@ -81,6 +127,14 @@ impl OperationalStateEntry {
             },
             origin: "or:system".to_string(),
             slices,
+            feeder_link_state,
+            rtt_ms,
+            doppler_shift_hz,
+            battery_soc_pct,
+            active_targets,
+            range_resolution_cm,
+            velocity_resolution_cms,
+            sensing_confidence_pct,
             last_error: None,
         }
     }
@@ -108,6 +162,42 @@ impl OperationalStateEntry {
             xml.push_str(&format!(
                 "<cellState{orig}>{}</cellState>",
                 xml_escape(&self.cell_state)
+            ));
+        }
+        if let Some(ref fl) = self.feeder_link_state {
+            xml.push_str(&format!(
+                "<feederLinkState{orig}>{}</feederLinkState>",
+                xml_escape(fl)
+            ));
+        }
+        if let Some(rtt) = self.rtt_ms {
+            xml.push_str(&format!("<rttMs{orig}>{rtt}</rttMs>"));
+        }
+        if let Some(ref dop) = self.doppler_shift_hz {
+            xml.push_str(&format!(
+                "<dopplerShiftHz{orig}>{}</dopplerShiftHz>",
+                xml_escape(dop)
+            ));
+        }
+        if let Some(soc) = self.battery_soc_pct {
+            xml.push_str(&format!("<batterySocPct{orig}>{soc}</batterySocPct>"));
+        }
+        if let Some(tgts) = self.active_targets {
+            xml.push_str(&format!("<activeTargets{orig}>{tgts}</activeTargets>"));
+        }
+        if let Some(rres) = self.range_resolution_cm {
+            xml.push_str(&format!(
+                "<rangeResolutionCm{orig}>{rres}</rangeResolutionCm>"
+            ));
+        }
+        if let Some(vres) = self.velocity_resolution_cms {
+            xml.push_str(&format!(
+                "<velocityResolutionCms{orig}>{vres}</velocityResolutionCms>"
+            ));
+        }
+        if let Some(conf) = self.sensing_confidence_pct {
+            xml.push_str(&format!(
+                "<sensingConfidencePct{orig}>{conf}</sensingConfidencePct>"
             ));
         }
         xml
@@ -159,6 +249,8 @@ pub struct SouthboundChangeItem {
     pub gpu_accelerator_profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai_rrm_policy_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensing_prb_budget_pct: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -398,6 +490,22 @@ pub fn build_degraded_operational_entries(
                 cell_state: "INACTIVE".to_string(),
                 origin: "or:system".to_string(),
                 slices: Vec::new(),
+                feeder_link_state: if ch.kind == ManagedFunctionKind::NTNFunction {
+                    Some("LOS_BLACKOUT".to_string())
+                } else {
+                    None
+                },
+                rtt_ms: None,
+                doppler_shift_hz: None,
+                battery_soc_pct: None,
+                active_targets: if ch.kind == ManagedFunctionKind::ISACFunction {
+                    Some(0)
+                } else {
+                    None
+                },
+                range_resolution_cm: None,
+                velocity_resolution_cms: None,
+                sensing_confidence_pct: None,
                 last_error: Some(err_msg.to_string()),
             },
         );

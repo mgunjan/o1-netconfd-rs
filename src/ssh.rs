@@ -284,6 +284,10 @@ impl Drop for NetconfConnection {
     }
 }
 
+pub fn build_server_config_pub() -> Result<russh::server::Config> {
+    build_server_config()
+}
+
 fn build_server_config() -> Result<russh::server::Config> {
     let host_key = PrivateKey::random(&mut russh::keys::ssh_key::rand_core::OsRng, Algorithm::Ed25519)?;
     Ok(russh::server::Config {

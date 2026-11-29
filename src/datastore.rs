@@ -15,7 +15,10 @@ use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex};
 
 pub const DEMO_NS: &str = "urn:demo:o1:nrcelldu";
+pub const ODU_3GPP_NS: &str = "urn:3gpp:sa5:_3gpp-nr-nrm-nrcelldu";
 pub const OCU_NRM_NS: &str = "urn:3gpp:sa5:_3gpp-nr-nrm-nrcellcu";
+pub const NTN_NRM_NS: &str = "urn:3gpp:sa5:_3gpp-nr-nrm-ntn";
+pub const ISAC_NRM_NS: &str = "urn:3gpp:sa5:_3gpp-6g-nrm-isac";
 pub const PROVENANCE_NS: &str = "urn:o1:provenance:1.0";
 pub const NOTIF_WRAP_NS: &str = "urn:ietf:params:xml:ns:netconf:notification:1.0";
 pub const REPLAY_MOD_NS: &str = "urn:ietf:params:xml:ns:netmod:notification";
@@ -110,7 +113,7 @@ pub enum ChangedBy {
     },
 }
 
-/// Origin loop that authored a configuration transition across O-RAN control timescales.
+/// Origin loop that authored a configuration transition across O-RAN, AI-RAN, NTN, and ISAC timescales.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum WriterOrigin {
@@ -119,6 +122,9 @@ pub enum WriterOrigin {
     ServerRollback,
     E2Xapp,
     GpuDapp,
+    SatObcAutonomy,
+    FeederHandover,
+    IsacSensingLoop,
 }
 
 impl WriterOrigin {
@@ -128,6 +134,9 @@ impl WriterOrigin {
             Self::ServerRollback => "server-rollback",
             Self::E2Xapp => "e2-xapp",
             Self::GpuDapp => "gpu-dapp",
+            Self::SatObcAutonomy => "sat-obc",
+            Self::FeederHandover => "feeder-handover",
+            Self::IsacSensingLoop => "isac-sensing",
         }
     }
 
@@ -137,18 +146,23 @@ impl WriterOrigin {
             "server-rollback" | "server_rollback" | "server" => Some(Self::ServerRollback),
             "e2-xapp" | "e2_xapp" | "e2" => Some(Self::E2Xapp),
             "gpu-dapp" | "gpu_dapp" | "dapp" => Some(Self::GpuDapp),
+            "sat-obc" | "sat_obc" | "obc" => Some(Self::SatObcAutonomy),
+            "feeder-handover" | "feeder_handover" | "ntn-handover" => Some(Self::FeederHandover),
+            "isac-sensing" | "isac_sensing" | "isac" => Some(Self::IsacSensingLoop),
             _ => None,
         }
     }
 }
 
-/// Supported 3GPP TS 28.541 O-DU / O-CU NRM managed functions.
+/// Supported 3GPP TS 28.541 / Rel-20 6G NRM managed functions (`O-DU`, `O-CU`, `NTN`, `ISAC`).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ManagedFunctionKind {
     GNBCUCPFunction,
     GNBCUUPFunction,
     NRCellCU,
     NRCellDU,
+    NTNFunction,
+    ISACFunction,
 }
 
 impl ManagedFunctionKind {
@@ -158,18 +172,40 @@ impl ManagedFunctionKind {
             Self::GNBCUUPFunction => "GNBCUUPFunction",
             Self::NRCellCU => "NRCellCU",
             Self::NRCellDU => "NRCellDU",
+            Self::NTNFunction => "NTNFunction",
+            Self::ISACFunction => "ISACFunction",
         }
     }
 
     pub fn module_prefix(&self) -> &'static str {
         match self {
             Self::NRCellDU => "/demo-nrcelldu:managed-element",
+            Self::NTNFunction => "/_3gpp-nr-nrm-ntn:ManagedElement",
+            Self::ISACFunction => "/_3gpp-6g-nrm-isac:ManagedElement",
             _ => "/_3gpp-nr-nrm-nrcellcu:ManagedElement",
+        }
+    }
+
+    pub fn yang_module_name(&self) -> &'static str {
+        match self {
+            Self::NRCellDU => "demo-nrcelldu",
+            Self::NTNFunction => "_3gpp-nr-nrm-ntn",
+            Self::ISACFunction => "_3gpp-6g-nrm-isac",
+            _ => "_3gpp-nr-nrm-nrcellcu",
+        }
+    }
+
+    pub fn xml_namespace(&self) -> &'static str {
+        match self {
+            Self::NRCellDU => DEMO_NS,
+            Self::NTNFunction => NTN_NRM_NS,
+            Self::ISACFunction => ISAC_NRM_NS,
+            _ => OCU_NRM_NS,
         }
     }
 }
 
-/// Optional GPU AI-RAN operational & policy attributes on O-DU/O-CU managed functions.
+/// Optional GPU AI-RAN, 6G Regenerative NTN, and 6G ISAC attributes on managed functions.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ManagedAttributes {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -178,9 +214,27 @@ pub struct ManagedAttributes {
     pub gpu_accelerator_profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai_rrm_policy_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orbit_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beam_footprint_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ephemeris_epoch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k_offset_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensing_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensing_waveform: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensing_prb_budget_pct: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub privacy_mask_id: Option<String>,
 }
 
-/// Persisted O-CU managed function record (`GNBCUCPFunction`, `GNBCUUPFunction`, `NRCellCU`).
+/// Persisted managed function record (`GNBCUCPFunction`, `GNBCUUPFunction`, `NRCellCU`, `NTNFunction`, `ISACFunction`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CuObjectRecord {
     pub kind: ManagedFunctionKind,
@@ -189,7 +243,16 @@ pub struct CuObjectRecord {
     pub attrs: ManagedAttributes,
 }
 
-/// Parsed edit payload targeting an O-DU or O-CU managed function.
+/// Persisted arbitrary user-supplied YANG 1.1 XML subtree with causal provenance.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GenericXmlRecord {
+    pub namespace: String,
+    pub root_tag: String,
+    pub raw_xml: String,
+    pub provenance: LeafProvenance,
+}
+
+/// Parsed edit payload targeting an O-DU, O-CU, NTN, or ISAC managed function.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ObjectEdit {
     pub kind: ManagedFunctionKind,
@@ -200,6 +263,51 @@ pub struct ObjectEdit {
     pub gpu_accelerator_profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai_rrm_policy_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orbit_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beam_footprint_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ephemeris_epoch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k_offset_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensing_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensing_waveform: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensing_prb_budget_pct: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub privacy_mask_id: Option<String>,
+}
+
+impl Default for ObjectEdit {
+    fn default() -> Self {
+        Self::new(ManagedFunctionKind::NRCellDU, "cell-1")
+    }
+}
+
+impl ObjectEdit {
+    pub fn new(kind: ManagedFunctionKind, id: impl Into<String>) -> Self {
+        Self {
+            kind,
+            id: id.into(),
+            administrative_state: None,
+            gpu_accelerator_profile: None,
+            ai_rrm_policy_id: None,
+            orbit_type: None,
+            payload_mode: None,
+            beam_footprint_mode: None,
+            ephemeris_epoch: None,
+            k_offset_ms: None,
+            sensing_mode: None,
+            sensing_waveform: None,
+            sensing_prb_budget_pct: None,
+            privacy_mask_id: None,
+        }
+    }
 }
 
 /// Optional IETF transaction-id, W3C traceparent, and control-loop `writer-origin`.
@@ -372,6 +480,8 @@ pub struct PersistedStore {
     pub running_cu_objects: BTreeMap<String, CuObjectRecord>,
     #[serde(default)]
     pub running_provenance: BTreeMap<String, LeafProvenance>,
+    #[serde(default)]
+    pub generic_modules: BTreeMap<String, GenericXmlRecord>,
     pub pending_commit: PendingCommitState,
     pub notifications: Vec<NotificationRecord>,
 }
@@ -387,6 +497,7 @@ impl Default for PersistedStore {
             running_du_ext: BTreeMap::new(),
             running_cu_objects: BTreeMap::new(),
             running_provenance: BTreeMap::new(),
+            generic_modules: BTreeMap::new(),
             pending_commit: PendingCommitState::Idle,
             notifications: Vec::new(),
         }
@@ -400,6 +511,7 @@ struct DatastoreSnapshot {
     candidate_du_ext: BTreeMap<String, ManagedAttributes>,
     candidate_cu_objects: BTreeMap<String, CuObjectRecord>,
     candidate_provenance: BTreeMap<String, LeafProvenance>,
+    candidate_generic_modules: BTreeMap<String, GenericXmlRecord>,
     candidate_dirty: std::collections::BTreeSet<String>,
 }
 
@@ -409,12 +521,14 @@ impl DatastoreSnapshot {
         let candidate_du_ext = persisted.running_du_ext.clone();
         let candidate_cu_objects = persisted.running_cu_objects.clone();
         let candidate_provenance = persisted.running_provenance.clone();
+        let candidate_generic_modules = persisted.generic_modules.clone();
         Self {
             persisted,
             candidate_cells,
             candidate_du_ext,
             candidate_cu_objects,
             candidate_provenance,
+            candidate_generic_modules,
             candidate_dirty: std::collections::BTreeSet::new(),
         }
     }
@@ -655,6 +769,103 @@ impl DatastoreEngine {
         guard.load_dir(dir)
     }
 
+    pub fn register_yang_module_str(&self, raw_yang: &str) -> Result<()> {
+        let mut guard = self
+            .yang
+            .write()
+            .map_err(|_| anyhow::anyhow!("YANG registry lock poisoned"))?;
+        guard.register_yang_str(raw_yang)
+    }
+
+    /// Persist a generic YANG-validated XML subtree (`o-ran-sync` or any custom loaded `.yang` module)
+    /// into `candidate` or `running` with full `redb` ACID durability and causal provenance!
+    pub async fn edit_generic_xml_with_identity(
+        &self,
+        target: &str,
+        raw_config_xml: &str,
+        identity: &crate::nacm::ClientIdentity,
+        session_id: u64,
+        meta: WriteMeta,
+    ) -> Result<(), NetconfError> {
+        self.validate_xml_payload(raw_config_xml, false)?;
+        let elems = crate::yang::parse_xml_forest(raw_config_xml)?;
+        if elems.is_empty() {
+            return Err(NetconfError::invalid_value("Empty generic config payload"));
+        }
+        let now = Utc::now();
+        let prov = LeafProvenance {
+            owner_principal: identity.username.clone(),
+            owner_session_id: session_id,
+            writer_origin: meta.writer_origin,
+            tx_id: meta.tx_id.clone(),
+            traceparent: meta.traceparent.clone(),
+            updated_at: now,
+        };
+        for el in &elems {
+            let path = format!("/{}", el.name);
+            self.nacm
+                .check_write_path(identity, "*", &path, crate::nacm::AccessOp::Update)?;
+        }
+
+        let mut guard = self.inner.lock().await;
+        match target {
+            "candidate" => {
+                for el in elems {
+                    let ns = el.namespace.clone().unwrap_or_default();
+                    let key = format!("{ns}:{}", el.name);
+                    guard.snapshot.candidate_generic_modules.insert(
+                        key,
+                        GenericXmlRecord {
+                            namespace: ns,
+                            root_tag: el.name.clone(),
+                            raw_xml: el.to_xml(),
+                            provenance: prov.clone(),
+                        },
+                    );
+                }
+                Ok(())
+            }
+            "running" => {
+                let prev_len = guard.snapshot.persisted.notifications.len();
+                let mut staged = guard.snapshot.clone();
+                let mut targets = Vec::new();
+                for el in elems {
+                    let ns = el.namespace.clone().unwrap_or_default();
+                    let key = format!("{ns}:{}", el.name);
+                    let rec = GenericXmlRecord {
+                        namespace: ns,
+                        root_tag: el.name.clone(),
+                        raw_xml: el.to_xml(),
+                        provenance: prov.clone(),
+                    };
+                    targets.push(format!("/{}", el.name));
+                    staged.persisted.generic_modules.insert(key.clone(), rec.clone());
+                    staged.candidate_generic_modules.insert(key, rec);
+                }
+                append_notification(
+                    &mut staged.persisted,
+                    now,
+                    NotificationPayload::ConfigChange {
+                        changed_by: ChangedBy::Session {
+                            username: identity.username.clone(),
+                            session_id,
+                            source_host: identity.source_host.clone(),
+                        },
+                        datastore: "running".to_string(),
+                        targets,
+                        writer_origin: meta.writer_origin,
+                        tx_id: meta.tx_id,
+                        traceparent: meta.traceparent,
+                    },
+                );
+                self.commit_staged(&mut guard, staged, prev_len)
+                    .map_err(|e| NetconfError::operation_failed(e.to_string()))?;
+                Ok(())
+            }
+            other => Err(NetconfError::invalid_value(format!("Unsupported target: {other}"))),
+        }
+    }
+
     pub fn yang_content_id(&self) -> String {
         self.yang
             .read()
@@ -818,6 +1029,12 @@ impl DatastoreEngine {
                     config_filter,
                     with_origin,
                 );
+                if config_filter != Some(false) {
+                    xml.push_str(&render_generic_modules_xml(
+                        &snap.persisted.generic_modules,
+                        with_provenance,
+                    ));
+                }
                 if config_filter != Some(true) {
                     xml.push_str(&self.render_yang_library_xml());
                     xml.push_str(&self.render_netconf_monitoring_xml());
@@ -1068,27 +1285,31 @@ impl DatastoreEngine {
     ) -> Result<String, NetconfError> {
         let guard = self.inner.lock().await;
         let snap = &guard.snapshot;
-        let (du, du_ext, cu, prov) = match source {
+        let (du, du_ext, cu, prov, gen_mods) = match source {
             "running" => (
                 &snap.persisted.running_cells,
                 &snap.persisted.running_du_ext,
                 &snap.persisted.running_cu_objects,
                 &snap.persisted.running_provenance,
+                &snap.persisted.generic_modules,
             ),
             "candidate" => (
                 &snap.candidate_cells,
                 &snap.candidate_du_ext,
                 &snap.candidate_cu_objects,
                 &snap.candidate_provenance,
+                &snap.candidate_generic_modules,
             ),
             other => return Err(NetconfError::invalid_value(format!("Unsupported datastore: {other}"))),
         };
-        Ok(render_datastore_xml_with_provenance(
+        let mut out = render_datastore_xml_with_provenance(
             du,
             du_ext,
             cu,
             if with_provenance { Some(prov) } else { None },
-        ))
+        );
+        out.push_str(&render_generic_modules_xml(gen_mods, with_provenance));
+        Ok(out)
     }
 
     pub async fn lock(&self, target: &str, session_id: u64) -> Result<(), NetconfError> {
@@ -1169,13 +1390,8 @@ impl DatastoreEngine {
         source_host: Option<String>,
         meta: WriteMeta,
     ) -> Result<(), NetconfError> {
-        let edit = ObjectEdit {
-            kind: ManagedFunctionKind::NRCellDU,
-            id: cell_id.to_string(),
-            administrative_state: Some(admin_state.to_string()),
-            gpu_accelerator_profile: None,
-            ai_rrm_policy_id: None,
-        };
+        let mut edit = ObjectEdit::new(ManagedFunctionKind::NRCellDU, cell_id);
+        edit.administrative_state = Some(admin_state.to_string());
         self.edit_objects_with_meta(target, &[edit], username, session_id, source_host, meta)
             .await
     }
@@ -2008,16 +2224,28 @@ fn leaf_prov_key(kind: ManagedFunctionKind, id: &str, attr: &str) -> String {
     }
 }
 
+fn has_any_edit_leaf(edit: &ObjectEdit) -> bool {
+    edit.administrative_state.is_some()
+        || edit.gpu_accelerator_profile.is_some()
+        || edit.ai_rrm_policy_id.is_some()
+        || edit.orbit_type.is_some()
+        || edit.payload_mode.is_some()
+        || edit.beam_footprint_mode.is_some()
+        || edit.ephemeris_epoch.is_some()
+        || edit.k_offset_ms.is_some()
+        || edit.sensing_mode.is_some()
+        || edit.sensing_waveform.is_some()
+        || edit.sensing_prb_budget_pct.is_some()
+        || edit.privacy_mask_id.is_some()
+}
+
 fn validate_object_edit(edit: &ObjectEdit) -> Result<(), NetconfError> {
     if edit.id.trim().is_empty() {
         return Err(NetconfError::invalid_value("Missing managed function id"));
     }
-    if edit.administrative_state.is_none()
-        && edit.gpu_accelerator_profile.is_none()
-        && edit.ai_rrm_policy_id.is_none()
-    {
+    if !has_any_edit_leaf(edit) {
         return Err(NetconfError::invalid_value(
-            "Missing administrativeState or GPU AI-RAN attributes in edit-config",
+            "Missing configuration attributes in edit-config",
         ));
     }
     if let Some(ref admin_state) = edit.administrative_state {
@@ -2036,9 +2264,46 @@ fn validate_object_edit(edit: &ObjectEdit) -> Result<(), NetconfError> {
     }
     if let Some(ref policy_id) = edit.ai_rrm_policy_id {
         if policy_id.trim().is_empty() {
-            return Err(NetconfError::invalid_value(
-                "aiRrmPolicyId must not be empty",
-            ));
+            return Err(NetconfError::invalid_value("aiRrmPolicyId must not be empty"));
+        }
+    }
+    if let Some(ref orb) = edit.orbit_type {
+        if !matches!(orb.as_str(), "LEO" | "MEO" | "GEO" | "HAPS") {
+            return Err(NetconfError::invalid_value(format!("Invalid orbitType: {orb}")));
+        }
+    }
+    if let Some(ref pm) = edit.payload_mode {
+        if !matches!(pm.as_str(), "TRANSPARENT" | "REGENERATIVE_DU" | "REGENERATIVE_GNB") {
+            return Err(NetconfError::invalid_value(format!("Invalid payloadMode: {pm}")));
+        }
+    }
+    if let Some(ref bf) = edit.beam_footprint_mode {
+        if !matches!(bf.as_str(), "EARTH_FIXED" | "QUASI_EARTH_FIXED" | "MOVING") {
+            return Err(NetconfError::invalid_value(format!(
+                "Invalid beamFootprintMode: {bf}"
+            )));
+        }
+    }
+    if let Some(ref sm) = edit.sensing_mode {
+        if !matches!(
+            sm.as_str(),
+            "DISABLED" | "MONOSTATIC" | "BISTATIC" | "MULTISTATIC_NTN"
+        ) {
+            return Err(NetconfError::invalid_value(format!("Invalid sensingMode: {sm}")));
+        }
+    }
+    if let Some(ref sw) = edit.sensing_waveform {
+        if !matches!(sw.as_str(), "OFDM_JOINT" | "OTFS" | "FMCW_HYBRID") {
+            return Err(NetconfError::invalid_value(format!(
+                "Invalid sensingWaveform: {sw}"
+            )));
+        }
+    }
+    if let Some(prb) = edit.sensing_prb_budget_pct {
+        if prb > 100 {
+            return Err(NetconfError::invalid_value(format!(
+                "sensingPrbBudgetPct {prb} must be <= 100"
+            )));
         }
     }
     Ok(())
@@ -2120,6 +2385,81 @@ fn apply_rollback_snapshot(
     }
 }
 
+fn apply_ext_fields_candidate(
+    kind: ManagedFunctionKind,
+    id: &str,
+    attrs: &mut ManagedAttributes,
+    edit: &ObjectEdit,
+    prov: &LeafProvenance,
+    cand_prov: &mut BTreeMap<String, LeafProvenance>,
+    cand_dirty: &mut std::collections::BTreeSet<String>,
+) {
+    macro_rules! set_opt {
+        ($field:ident, $leaf:expr, $conv:expr) => {
+            if let Some(ref v) = edit.$field {
+                attrs.$field = Some($conv(v));
+                let k = leaf_prov_key(kind, id, $leaf);
+                cand_prov.insert(k.clone(), prov.clone());
+                cand_dirty.insert(k);
+            }
+        };
+    }
+    set_opt!(administrative_state, "administrativeState", |v: &String| v.clone());
+    set_opt!(gpu_accelerator_profile, "gpuAcceleratorProfile", |v: &String| v.clone());
+    set_opt!(ai_rrm_policy_id, "aiRrmPolicyId", |v: &String| v.clone());
+    set_opt!(orbit_type, "orbitType", |v: &String| v.clone());
+    set_opt!(payload_mode, "payloadMode", |v: &String| v.clone());
+    set_opt!(beam_footprint_mode, "beamFootprintMode", |v: &String| v.clone());
+    set_opt!(ephemeris_epoch, "ephemerisEpoch", |v: &String| v.clone());
+    set_opt!(k_offset_ms, "kOffsetMs", |v: &u32| *v);
+    set_opt!(sensing_mode, "sensingMode", |v: &String| v.clone());
+    set_opt!(sensing_waveform, "sensingWaveform", |v: &String| v.clone());
+    set_opt!(sensing_prb_budget_pct, "sensingPrbBudgetPct", |v: &u32| *v);
+    set_opt!(privacy_mask_id, "privacyMaskId", |v: &String| v.clone());
+}
+
+fn apply_ext_fields_running(
+    kind: ManagedFunctionKind,
+    id: &str,
+    run_attrs: &mut ManagedAttributes,
+    cand_attrs: &mut ManagedAttributes,
+    edit: &ObjectEdit,
+    prov: &LeafProvenance,
+    run_prov: &mut BTreeMap<String, LeafProvenance>,
+    cand_prov: &mut BTreeMap<String, LeafProvenance>,
+    cand_dirty: &mut std::collections::BTreeSet<String>,
+    changed_targets: &mut Vec<String>,
+) {
+    macro_rules! set_run {
+        ($field:ident, $leaf:expr, $conv:expr) => {
+            if let Some(ref v) = edit.$field {
+                let nv = $conv(v);
+                if run_attrs.$field.as_ref() != Some(&nv) {
+                    changed_targets.push(leaf_target_path(kind, id, $leaf));
+                }
+                run_attrs.$field = Some(nv.clone());
+                cand_attrs.$field = Some(nv);
+                let k = leaf_prov_key(kind, id, $leaf);
+                run_prov.insert(k.clone(), prov.clone());
+                cand_prov.insert(k.clone(), prov.clone());
+                cand_dirty.remove(&k);
+            }
+        };
+    }
+    set_run!(administrative_state, "administrativeState", |v: &String| v.clone());
+    set_run!(gpu_accelerator_profile, "gpuAcceleratorProfile", |v: &String| v.clone());
+    set_run!(ai_rrm_policy_id, "aiRrmPolicyId", |v: &String| v.clone());
+    set_run!(orbit_type, "orbitType", |v: &String| v.clone());
+    set_run!(payload_mode, "payloadMode", |v: &String| v.clone());
+    set_run!(beam_footprint_mode, "beamFootprintMode", |v: &String| v.clone());
+    set_run!(ephemeris_epoch, "ephemerisEpoch", |v: &String| v.clone());
+    set_run!(k_offset_ms, "kOffsetMs", |v: &u32| *v);
+    set_run!(sensing_mode, "sensingMode", |v: &String| v.clone());
+    set_run!(sensing_waveform, "sensingWaveform", |v: &String| v.clone());
+    set_run!(sensing_prb_budget_pct, "sensingPrbBudgetPct", |v: &u32| *v);
+    set_run!(privacy_mask_id, "privacyMaskId", |v: &String| v.clone());
+}
+
 fn apply_edits_to_candidate(
     snap: &mut DatastoreSnapshot,
     edits: &[ObjectEdit],
@@ -2135,22 +2475,18 @@ fn apply_edits_to_candidate(
                     snap.candidate_dirty.insert(k);
                 }
                 if edit.gpu_accelerator_profile.is_some() || edit.ai_rrm_policy_id.is_some() {
-                    let ext = snap
-                        .candidate_du_ext
-                        .entry(edit.id.clone())
-                        .or_default();
-                    if let Some(ref g) = edit.gpu_accelerator_profile {
-                        ext.gpu_accelerator_profile = Some(g.clone());
-                        let k = leaf_prov_key(edit.kind, &edit.id, "gpuAcceleratorProfile");
-                        snap.candidate_provenance.insert(k.clone(), prov.clone());
-                        snap.candidate_dirty.insert(k);
-                    }
-                    if let Some(ref p) = edit.ai_rrm_policy_id {
-                        ext.ai_rrm_policy_id = Some(p.clone());
-                        let k = leaf_prov_key(edit.kind, &edit.id, "aiRrmPolicyId");
-                        snap.candidate_provenance.insert(k.clone(), prov.clone());
-                        snap.candidate_dirty.insert(k);
-                    }
+                    let ext = snap.candidate_du_ext.entry(edit.id.clone()).or_default();
+                    let mut du_only = edit.clone();
+                    du_only.administrative_state = None;
+                    apply_ext_fields_candidate(
+                        edit.kind,
+                        &edit.id,
+                        ext,
+                        &du_only,
+                        prov,
+                        &mut snap.candidate_provenance,
+                        &mut snap.candidate_dirty,
+                    );
                 }
             }
             kind => {
@@ -2163,24 +2499,15 @@ fn apply_edits_to_candidate(
                         id: edit.id.clone(),
                         attrs: ManagedAttributes::default(),
                     });
-                if let Some(ref st) = edit.administrative_state {
-                    rec.attrs.administrative_state = Some(st.clone());
-                    let k = leaf_prov_key(kind, &edit.id, "administrativeState");
-                    snap.candidate_provenance.insert(k.clone(), prov.clone());
-                    snap.candidate_dirty.insert(k);
-                }
-                if let Some(ref g) = edit.gpu_accelerator_profile {
-                    rec.attrs.gpu_accelerator_profile = Some(g.clone());
-                    let k = leaf_prov_key(kind, &edit.id, "gpuAcceleratorProfile");
-                    snap.candidate_provenance.insert(k.clone(), prov.clone());
-                    snap.candidate_dirty.insert(k);
-                }
-                if let Some(ref p) = edit.ai_rrm_policy_id {
-                    rec.attrs.ai_rrm_policy_id = Some(p.clone());
-                    let k = leaf_prov_key(kind, &edit.id, "aiRrmPolicyId");
-                    snap.candidate_provenance.insert(k.clone(), prov.clone());
-                    snap.candidate_dirty.insert(k);
-                }
+                apply_ext_fields_candidate(
+                    kind,
+                    &edit.id,
+                    &mut rec.attrs,
+                    edit,
+                    prov,
+                    &mut snap.candidate_provenance,
+                    &mut snap.candidate_dirty,
+                );
             }
         }
     }
@@ -2208,37 +2535,22 @@ fn apply_edits_to_running(
                     }
                 }
                 if edit.gpu_accelerator_profile.is_some() || edit.ai_rrm_policy_id.is_some() {
-                    let run_ext = snap
-                        .persisted
-                        .running_du_ext
-                        .entry(edit.id.clone())
-                        .or_default();
-                    let cand_ext = snap
-                        .candidate_du_ext
-                        .entry(edit.id.clone())
-                        .or_default();
-                    if let Some(ref g) = edit.gpu_accelerator_profile {
-                        if run_ext.gpu_accelerator_profile.as_deref() != Some(g.as_str()) {
-                            changed_targets.push(leaf_target_path(edit.kind, &edit.id, "gpuAcceleratorProfile"));
-                        }
-                        run_ext.gpu_accelerator_profile = Some(g.clone());
-                        cand_ext.gpu_accelerator_profile = Some(g.clone());
-                        let k = leaf_prov_key(edit.kind, &edit.id, "gpuAcceleratorProfile");
-                        snap.persisted.running_provenance.insert(k.clone(), prov.clone());
-                        snap.candidate_provenance.insert(k.clone(), prov.clone());
-                        snap.candidate_dirty.remove(&k);
-                    }
-                    if let Some(ref p) = edit.ai_rrm_policy_id {
-                        if run_ext.ai_rrm_policy_id.as_deref() != Some(p.as_str()) {
-                            changed_targets.push(leaf_target_path(edit.kind, &edit.id, "aiRrmPolicyId"));
-                        }
-                        run_ext.ai_rrm_policy_id = Some(p.clone());
-                        cand_ext.ai_rrm_policy_id = Some(p.clone());
-                        let k = leaf_prov_key(edit.kind, &edit.id, "aiRrmPolicyId");
-                        snap.persisted.running_provenance.insert(k.clone(), prov.clone());
-                        snap.candidate_provenance.insert(k.clone(), prov.clone());
-                        snap.candidate_dirty.remove(&k);
-                    }
+                    let run_ext = snap.persisted.running_du_ext.entry(edit.id.clone()).or_default();
+                    let cand_ext = snap.candidate_du_ext.entry(edit.id.clone()).or_default();
+                    let mut du_only = edit.clone();
+                    du_only.administrative_state = None;
+                    apply_ext_fields_running(
+                        edit.kind,
+                        &edit.id,
+                        run_ext,
+                        cand_ext,
+                        &du_only,
+                        prov,
+                        &mut snap.persisted.running_provenance,
+                        &mut snap.candidate_provenance,
+                        &mut snap.candidate_dirty,
+                        &mut changed_targets,
+                    );
                 }
             }
             kind => {
@@ -2260,43 +2572,55 @@ fn apply_edits_to_running(
                         id: edit.id.clone(),
                         attrs: ManagedAttributes::default(),
                     });
-                if let Some(ref st) = edit.administrative_state {
-                    if run_rec.attrs.administrative_state.as_deref() != Some(st.as_str()) {
-                        changed_targets.push(leaf_target_path(kind, &edit.id, "administrativeState"));
-                    }
-                    run_rec.attrs.administrative_state = Some(st.clone());
-                    cand_rec.attrs.administrative_state = Some(st.clone());
-                    let k = leaf_prov_key(kind, &edit.id, "administrativeState");
-                    snap.persisted.running_provenance.insert(k.clone(), prov.clone());
-                    snap.candidate_provenance.insert(k.clone(), prov.clone());
-                    snap.candidate_dirty.remove(&k);
-                }
-                if let Some(ref g) = edit.gpu_accelerator_profile {
-                    if run_rec.attrs.gpu_accelerator_profile.as_deref() != Some(g.as_str()) {
-                        changed_targets.push(leaf_target_path(kind, &edit.id, "gpuAcceleratorProfile"));
-                    }
-                    run_rec.attrs.gpu_accelerator_profile = Some(g.clone());
-                    cand_rec.attrs.gpu_accelerator_profile = Some(g.clone());
-                    let k = leaf_prov_key(kind, &edit.id, "gpuAcceleratorProfile");
-                    snap.persisted.running_provenance.insert(k.clone(), prov.clone());
-                    snap.candidate_provenance.insert(k.clone(), prov.clone());
-                    snap.candidate_dirty.remove(&k);
-                }
-                if let Some(ref p) = edit.ai_rrm_policy_id {
-                    if run_rec.attrs.ai_rrm_policy_id.as_deref() != Some(p.as_str()) {
-                        changed_targets.push(leaf_target_path(kind, &edit.id, "aiRrmPolicyId"));
-                    }
-                    run_rec.attrs.ai_rrm_policy_id = Some(p.clone());
-                    cand_rec.attrs.ai_rrm_policy_id = Some(p.clone());
-                    let k = leaf_prov_key(kind, &edit.id, "aiRrmPolicyId");
-                    snap.persisted.running_provenance.insert(k.clone(), prov.clone());
-                    snap.candidate_provenance.insert(k.clone(), prov.clone());
-                    snap.candidate_dirty.remove(&k);
-                }
+                apply_ext_fields_running(
+                    kind,
+                    &edit.id,
+                    &mut run_rec.attrs,
+                    &mut cand_rec.attrs,
+                    edit,
+                    prov,
+                    &mut snap.persisted.running_provenance,
+                    &mut snap.candidate_provenance,
+                    &mut snap.candidate_dirty,
+                    &mut changed_targets,
+                );
             }
         }
     }
     changed_targets
+}
+
+fn push_attr_leaves(
+    out: &mut BTreeMap<String, (String, Option<String>)>,
+    kind: ManagedFunctionKind,
+    id: &str,
+    attrs: &ManagedAttributes,
+) {
+    macro_rules! push_opt {
+        ($val_opt:expr, $leaf:expr) => {
+            if let Some(v) = $val_opt {
+                out.insert(
+                    leaf_prov_key(kind, id, $leaf),
+                    (leaf_target_path(kind, id, $leaf), Some(v)),
+                );
+            }
+        };
+    }
+    push_opt!(attrs.administrative_state.clone(), "administrativeState");
+    push_opt!(attrs.gpu_accelerator_profile.clone(), "gpuAcceleratorProfile");
+    push_opt!(attrs.ai_rrm_policy_id.clone(), "aiRrmPolicyId");
+    push_opt!(attrs.orbit_type.clone(), "orbitType");
+    push_opt!(attrs.payload_mode.clone(), "payloadMode");
+    push_opt!(attrs.beam_footprint_mode.clone(), "beamFootprintMode");
+    push_opt!(attrs.ephemeris_epoch.clone(), "ephemerisEpoch");
+    push_opt!(attrs.k_offset_ms.map(|n| n.to_string()), "kOffsetMs");
+    push_opt!(attrs.sensing_mode.clone(), "sensingMode");
+    push_opt!(attrs.sensing_waveform.clone(), "sensingWaveform");
+    push_opt!(
+        attrs.sensing_prb_budget_pct.map(|n| n.to_string()),
+        "sensingPrbBudgetPct"
+    );
+    push_opt!(attrs.privacy_mask_id.clone(), "privacyMaskId");
 }
 
 fn collect_leaf_snapshot(
@@ -2315,53 +2639,10 @@ fn collect_leaf_snapshot(
         );
     }
     for (id, ext) in du_ext {
-        if let Some(ref g) = ext.gpu_accelerator_profile {
-            out.insert(
-                leaf_prov_key(ManagedFunctionKind::NRCellDU, id, "gpuAcceleratorProfile"),
-                (
-                    leaf_target_path(ManagedFunctionKind::NRCellDU, id, "gpuAcceleratorProfile"),
-                    Some(g.clone()),
-                ),
-            );
-        }
-        if let Some(ref p) = ext.ai_rrm_policy_id {
-            out.insert(
-                leaf_prov_key(ManagedFunctionKind::NRCellDU, id, "aiRrmPolicyId"),
-                (
-                    leaf_target_path(ManagedFunctionKind::NRCellDU, id, "aiRrmPolicyId"),
-                    Some(p.clone()),
-                ),
-            );
-        }
+        push_attr_leaves(&mut out, ManagedFunctionKind::NRCellDU, id, ext);
     }
     for rec in cu_objects.values() {
-        if let Some(ref st) = rec.attrs.administrative_state {
-            out.insert(
-                leaf_prov_key(rec.kind, &rec.id, "administrativeState"),
-                (
-                    leaf_target_path(rec.kind, &rec.id, "administrativeState"),
-                    Some(st.clone()),
-                ),
-            );
-        }
-        if let Some(ref g) = rec.attrs.gpu_accelerator_profile {
-            out.insert(
-                leaf_prov_key(rec.kind, &rec.id, "gpuAcceleratorProfile"),
-                (
-                    leaf_target_path(rec.kind, &rec.id, "gpuAcceleratorProfile"),
-                    Some(g.clone()),
-                ),
-            );
-        }
-        if let Some(ref p) = rec.attrs.ai_rrm_policy_id {
-            out.insert(
-                leaf_prov_key(rec.kind, &rec.id, "aiRrmPolicyId"),
-                (
-                    leaf_target_path(rec.kind, &rec.id, "aiRrmPolicyId"),
-                    Some(p.clone()),
-                ),
-            );
-        }
+        push_attr_leaves(&mut out, rec.kind, &rec.id, &rec.attrs);
     }
     out
 }
@@ -2472,6 +2753,7 @@ fn promote_candidate_to_running(
     snap.persisted.running_cells = snap.candidate_cells.clone();
     snap.persisted.running_du_ext = snap.candidate_du_ext.clone();
     snap.persisted.running_cu_objects = snap.candidate_cu_objects.clone();
+    snap.persisted.generic_modules = snap.candidate_generic_modules.clone();
     snap.candidate_dirty.clear();
     let changed_targets: Vec<String> = changed_leaves.into_iter().map(|(_, p)| p).collect();
     (
@@ -2513,96 +2795,77 @@ fn format_prov_attrs(
         .unwrap_or_default()
 }
 
+fn render_managed_attrs_xml(
+    kind: ManagedFunctionKind,
+    id: &str,
+    attrs: &ManagedAttributes,
+    provenance: Option<&BTreeMap<String, LeafProvenance>>,
+    intended_attr: &str,
+) -> String {
+    let mut xml = String::new();
+    macro_rules! emit_leaf {
+        ($opt:expr, $tag:expr) => {
+            if let Some(val) = $opt {
+                let a = format_prov_attrs(provenance, &leaf_prov_key(kind, id, $tag));
+                xml.push_str(&format!(
+                    "<{tag}{intended_attr}{a}>{}</{tag}>",
+                    xml_escape(&val.to_string()),
+                    tag = $tag
+                ));
+            }
+        };
+    }
+    emit_leaf!(attrs.administrative_state.as_ref(), "administrativeState");
+    emit_leaf!(attrs.gpu_accelerator_profile.as_ref(), "gpuAcceleratorProfile");
+    emit_leaf!(attrs.ai_rrm_policy_id.as_ref(), "aiRrmPolicyId");
+    emit_leaf!(attrs.orbit_type.as_ref(), "orbitType");
+    emit_leaf!(attrs.payload_mode.as_ref(), "payloadMode");
+    emit_leaf!(attrs.beam_footprint_mode.as_ref(), "beamFootprintMode");
+    emit_leaf!(attrs.ephemeris_epoch.as_ref(), "ephemerisEpoch");
+    emit_leaf!(attrs.k_offset_ms.as_ref(), "kOffsetMs");
+    emit_leaf!(attrs.sensing_mode.as_ref(), "sensingMode");
+    emit_leaf!(attrs.sensing_waveform.as_ref(), "sensingWaveform");
+    emit_leaf!(attrs.sensing_prb_budget_pct.as_ref(), "sensingPrbBudgetPct");
+    emit_leaf!(attrs.privacy_mask_id.as_ref(), "privacyMaskId");
+    xml
+}
+
+fn render_generic_modules_xml(
+    mods: &BTreeMap<String, GenericXmlRecord>,
+    with_provenance: bool,
+) -> String {
+    let mut out = String::new();
+    for rec in mods.values() {
+        if with_provenance {
+            let mut prov_map = BTreeMap::new();
+            prov_map.insert("root".to_string(), rec.provenance.clone());
+            let pattrs = format_prov_attrs(Some(&prov_map), "root");
+            if let Some(gt) = rec.raw_xml.find('>') {
+                if rec.raw_xml[..gt].ends_with('/') {
+                    let prefix = &rec.raw_xml[..gt - 1];
+                    out.push_str(&format!("{prefix}{pattrs}/>"));
+                } else {
+                    let prefix = &rec.raw_xml[..gt];
+                    let rest = &rec.raw_xml[gt..];
+                    out.push_str(&format!("{prefix}{pattrs}{rest}"));
+                }
+            } else {
+                out.push_str(&rec.raw_xml);
+            }
+        } else {
+            out.push_str(&rec.raw_xml);
+        }
+    }
+    out
+}
+
 pub fn render_datastore_xml_with_provenance(
     du_cells: &BTreeMap<String, String>,
     du_ext: &BTreeMap<String, ManagedAttributes>,
     cu_objects: &BTreeMap<String, CuObjectRecord>,
     provenance: Option<&BTreeMap<String, LeafProvenance>>,
 ) -> String {
-    let mut du_inner = String::new();
-    for (id, state) in du_cells {
-        let admin_attrs = format_prov_attrs(
-            provenance,
-            &leaf_prov_key(ManagedFunctionKind::NRCellDU, id, "administrativeState"),
-        );
-        let mut extra_tags = String::new();
-        if let Some(ext) = du_ext.get(id) {
-            if let Some(ref gpu) = ext.gpu_accelerator_profile {
-                let gpu_attrs = format_prov_attrs(
-                    provenance,
-                    &leaf_prov_key(ManagedFunctionKind::NRCellDU, id, "gpuAcceleratorProfile"),
-                );
-                extra_tags.push_str(&format!(
-                    "<gpuAcceleratorProfile{gpu_attrs}>{}</gpuAcceleratorProfile>",
-                    xml_escape(gpu)
-                ));
-            }
-            if let Some(ref pol) = ext.ai_rrm_policy_id {
-                let pol_attrs = format_prov_attrs(
-                    provenance,
-                    &leaf_prov_key(ManagedFunctionKind::NRCellDU, id, "aiRrmPolicyId"),
-                );
-                extra_tags.push_str(&format!(
-                    "<aiRrmPolicyId{pol_attrs}>{}</aiRrmPolicyId>",
-                    xml_escape(pol)
-                ));
-            }
-        }
-        du_inner.push_str(&format!(
-            "<NRCellDU><id>{}</id><attributes><administrativeState{admin_attrs}>{}</administrativeState>{extra_tags}</attributes></NRCellDU>",
-            xml_escape(id),
-            xml_escape(state)
-        ));
-    }
-
-    let mut xml = format!("<managed-element xmlns=\"{DEMO_NS}\">{du_inner}</managed-element>");
-
-    if !cu_objects.is_empty() {
-        let mut cu_inner = String::new();
-        for rec in cu_objects.values() {
-            let tag = rec.kind.xml_tag();
-            let mut attrs_xml = String::new();
-            if let Some(ref st) = rec.attrs.administrative_state {
-                let a = format_prov_attrs(
-                    provenance,
-                    &leaf_prov_key(rec.kind, &rec.id, "administrativeState"),
-                );
-                attrs_xml.push_str(&format!(
-                    "<administrativeState{a}>{}</administrativeState>",
-                    xml_escape(st)
-                ));
-            }
-            if let Some(ref gpu) = rec.attrs.gpu_accelerator_profile {
-                let a = format_prov_attrs(
-                    provenance,
-                    &leaf_prov_key(rec.kind, &rec.id, "gpuAcceleratorProfile"),
-                );
-                attrs_xml.push_str(&format!(
-                    "<gpuAcceleratorProfile{a}>{}</gpuAcceleratorProfile>",
-                    xml_escape(gpu)
-                ));
-            }
-            if let Some(ref pol) = rec.attrs.ai_rrm_policy_id {
-                let a = format_prov_attrs(
-                    provenance,
-                    &leaf_prov_key(rec.kind, &rec.id, "aiRrmPolicyId"),
-                );
-                attrs_xml.push_str(&format!(
-                    "<aiRrmPolicyId{a}>{}</aiRrmPolicyId>",
-                    xml_escape(pol)
-                ));
-            }
-            cu_inner.push_str(&format!(
-                "<{tag}><id>{}</id><attributes>{attrs_xml}</attributes></{tag}>",
-                xml_escape(&rec.id)
-            ));
-        }
-        xml.push_str(&format!(
-            "<ManagedElement xmlns=\"{OCU_NRM_NS}\">{cu_inner}</ManagedElement>"
-        ));
-    }
-
-    xml
+    render_nmda_xml(du_cells, du_ext, cu_objects, provenance, None, None, false)
 }
 
 fn check_edit_nacm(
@@ -2610,22 +2873,27 @@ fn check_edit_nacm(
     identity: &crate::nacm::ClientIdentity,
     edit: &ObjectEdit,
 ) -> Result<(), NetconfError> {
-    let module_name = match edit.kind {
-        ManagedFunctionKind::NRCellDU => "demo-nrcelldu",
-        _ => "_3gpp-nr-nrm-nrcellcu",
-    };
-    if edit.administrative_state.is_some() {
-        let p = leaf_target_path(edit.kind, &edit.id, "administrativeState");
-        nacm.check_write_path(identity, module_name, &p, crate::nacm::AccessOp::Update)?;
+    let module_name = edit.kind.yang_module_name();
+    macro_rules! chk {
+        ($opt:expr, $leaf:expr) => {
+            if $opt.is_some() {
+                let p = leaf_target_path(edit.kind, &edit.id, $leaf);
+                nacm.check_write_path(identity, module_name, &p, crate::nacm::AccessOp::Update)?;
+            }
+        };
     }
-    if edit.gpu_accelerator_profile.is_some() {
-        let p = leaf_target_path(edit.kind, &edit.id, "gpuAcceleratorProfile");
-        nacm.check_write_path(identity, module_name, &p, crate::nacm::AccessOp::Update)?;
-    }
-    if edit.ai_rrm_policy_id.is_some() {
-        let p = leaf_target_path(edit.kind, &edit.id, "aiRrmPolicyId");
-        nacm.check_write_path(identity, module_name, &p, crate::nacm::AccessOp::Update)?;
-    }
+    chk!(edit.administrative_state, "administrativeState");
+    chk!(edit.gpu_accelerator_profile, "gpuAcceleratorProfile");
+    chk!(edit.ai_rrm_policy_id, "aiRrmPolicyId");
+    chk!(edit.orbit_type, "orbitType");
+    chk!(edit.payload_mode, "payloadMode");
+    chk!(edit.beam_footprint_mode, "beamFootprintMode");
+    chk!(edit.ephemeris_epoch, "ephemerisEpoch");
+    chk!(edit.k_offset_ms, "kOffsetMs");
+    chk!(edit.sensing_mode, "sensingMode");
+    chk!(edit.sensing_waveform, "sensingWaveform");
+    chk!(edit.sensing_prb_budget_pct, "sensingPrbBudgetPct");
+    chk!(edit.privacy_mask_id, "privacyMaskId");
     Ok(())
 }
 
@@ -2645,6 +2913,7 @@ fn build_southbound_request(
             administrative_state: e.administrative_state.clone(),
             gpu_accelerator_profile: e.gpu_accelerator_profile.clone(),
             ai_rrm_policy_id: e.ai_rrm_policy_id.clone(),
+            sensing_prb_budget_pct: e.sensing_prb_budget_pct,
         })
         .collect();
     build_southbound_request_from_items(changes, commit_seq, username, session_id, meta)
@@ -2692,6 +2961,7 @@ fn diff_southbound_changes(
                 administrative_state: Some(st.clone()),
                 gpu_accelerator_profile: ext.and_then(|x| x.gpu_accelerator_profile.clone()),
                 ai_rrm_policy_id: ext.and_then(|x| x.ai_rrm_policy_id.clone()),
+                sensing_prb_budget_pct: ext.and_then(|x| x.sensing_prb_budget_pct),
             });
         }
     }
@@ -2704,6 +2974,7 @@ fn diff_southbound_changes(
                 administrative_state: rec.attrs.administrative_state.clone(),
                 gpu_accelerator_profile: rec.attrs.gpu_accelerator_profile.clone(),
                 ai_rrm_policy_id: rec.attrs.ai_rrm_policy_id.clone(),
+                sensing_prb_budget_pct: rec.attrs.sensing_prb_budget_pct,
             });
         }
     }
@@ -2745,26 +3016,15 @@ fn render_nmda_xml(
                 xml_escape(state)
             ));
             if let Some(ext) = du_ext.get(id) {
-                if let Some(ref gpu) = ext.gpu_accelerator_profile {
-                    let gpu_attrs = format_prov_attrs(
-                        provenance,
-                        &leaf_prov_key(ManagedFunctionKind::NRCellDU, id, "gpuAcceleratorProfile"),
-                    );
-                    attrs_xml.push_str(&format!(
-                        "<gpuAcceleratorProfile{intended_attr}{gpu_attrs}>{}</gpuAcceleratorProfile>",
-                        xml_escape(gpu)
-                    ));
-                }
-                if let Some(ref pol) = ext.ai_rrm_policy_id {
-                    let pol_attrs = format_prov_attrs(
-                        provenance,
-                        &leaf_prov_key(ManagedFunctionKind::NRCellDU, id, "aiRrmPolicyId"),
-                    );
-                    attrs_xml.push_str(&format!(
-                        "<aiRrmPolicyId{intended_attr}{pol_attrs}>{}</aiRrmPolicyId>",
-                        xml_escape(pol)
-                    ));
-                }
+                let mut ext_no_admin = ext.clone();
+                ext_no_admin.administrative_state = None;
+                attrs_xml.push_str(&render_managed_attrs_xml(
+                    ManagedFunctionKind::NRCellDU,
+                    id,
+                    &ext_no_admin,
+                    provenance,
+                    intended_attr,
+                ));
             }
         }
 
@@ -2797,43 +3057,19 @@ fn render_nmda_xml(
 
     let mut xml = format!("<managed-element xmlns=\"{DEMO_NS}\"{or_ns}>{du_inner}</managed-element>");
 
-    if !cu_objects.is_empty() {
-        let mut cu_inner = String::new();
-        for rec in cu_objects.values() {
+    // Group non-DU records by their target 3GPP namespace (O-CU, NTN, ISAC)
+    for target_ns in [OCU_NRM_NS, NTN_NRM_NS, ISAC_NRM_NS] {
+        let mut ns_inner = String::new();
+        for rec in cu_objects
+            .values()
+            .filter(|r| r.kind.xml_namespace() == target_ns)
+        {
             let tag = rec.kind.xml_tag();
-            let mut attrs_xml = String::new();
-            if include_config {
-                if let Some(ref st) = rec.attrs.administrative_state {
-                    let a = format_prov_attrs(
-                        provenance,
-                        &leaf_prov_key(rec.kind, &rec.id, "administrativeState"),
-                    );
-                    attrs_xml.push_str(&format!(
-                        "<administrativeState{intended_attr}{a}>{}</administrativeState>",
-                        xml_escape(st)
-                    ));
-                }
-                if let Some(ref gpu) = rec.attrs.gpu_accelerator_profile {
-                    let a = format_prov_attrs(
-                        provenance,
-                        &leaf_prov_key(rec.kind, &rec.id, "gpuAcceleratorProfile"),
-                    );
-                    attrs_xml.push_str(&format!(
-                        "<gpuAcceleratorProfile{intended_attr}{a}>{}</gpuAcceleratorProfile>",
-                        xml_escape(gpu)
-                    ));
-                }
-                if let Some(ref pol) = rec.attrs.ai_rrm_policy_id {
-                    let a = format_prov_attrs(
-                        provenance,
-                        &leaf_prov_key(rec.kind, &rec.id, "aiRrmPolicyId"),
-                    );
-                    attrs_xml.push_str(&format!(
-                        "<aiRrmPolicyId{intended_attr}{a}>{}</aiRrmPolicyId>",
-                        xml_escape(pol)
-                    ));
-                }
-            }
+            let mut attrs_xml = if include_config {
+                render_managed_attrs_xml(rec.kind, &rec.id, &rec.attrs, provenance, intended_attr)
+            } else {
+                String::new()
+            };
             let mut slice_xml = String::new();
             if include_state {
                 let admin_default = rec
@@ -2854,14 +3090,16 @@ fn render_nmda_xml(
                 attrs_xml.push_str(&op_entry.render_operational_attrs_xml(with_origin));
                 slice_xml = op_entry.render_slice_pm_xml(with_origin);
             }
-            cu_inner.push_str(&format!(
+            ns_inner.push_str(&format!(
                 "<{tag}><id>{}</id><attributes>{attrs_xml}</attributes>{slice_xml}</{tag}>",
                 xml_escape(&rec.id)
             ));
         }
-        xml.push_str(&format!(
-            "<ManagedElement xmlns=\"{OCU_NRM_NS}\"{or_ns}>{cu_inner}</ManagedElement>"
-        ));
+        if !ns_inner.is_empty() {
+            xml.push_str(&format!(
+                "<ManagedElement xmlns=\"{target_ns}\"{or_ns}>{ns_inner}</ManagedElement>"
+            ));
+        }
     }
 
     xml
@@ -3274,13 +3512,14 @@ mod tests {
                     administrative_state: Some("UNLOCKED".into()),
                     gpu_accelerator_profile: Some("NONE".into()),
                     ai_rrm_policy_id: Some("rrm-base-v1".into()),
+                    ..Default::default()
                 },
                 ObjectEdit {
                     kind: ManagedFunctionKind::GNBCUUPFunction,
                     id: "cuup-1".into(),
                     administrative_state: Some("UNLOCKED".into()),
                     gpu_accelerator_profile: Some("DOCA_DPU".into()),
-                    ai_rrm_policy_id: None,
+                    ..Default::default()
                 },
                 ObjectEdit {
                     kind: ManagedFunctionKind::NRCellCU,
@@ -3288,13 +3527,14 @@ mod tests {
                     administrative_state: Some("UNLOCKED".into()),
                     gpu_accelerator_profile: Some("AERIAL_CUDA".into()),
                     ai_rrm_policy_id: Some("rrm-energy-v1".into()),
+                    ..Default::default()
                 },
                 ObjectEdit {
                     kind: ManagedFunctionKind::NRCellDU,
                     id: "cell-1".into(),
                     administrative_state: Some("UNLOCKED".into()),
                     gpu_accelerator_profile: Some("AERIAL_CUDA".into()),
-                    ai_rrm_policy_id: None,
+                    ..Default::default()
                 },
             ],
             "smo",
@@ -3327,9 +3567,8 @@ mod tests {
             &[ObjectEdit {
                 kind: ManagedFunctionKind::NRCellCU,
                 id: "cu-cell-1".into(),
-                administrative_state: None,
-                gpu_accelerator_profile: None,
                 ai_rrm_policy_id: Some("rrm-slot-gpu-v9".into()),
+                ..Default::default()
             }],
             "aerial-dapp",
             WriterOrigin::GpuDapp,
@@ -3347,8 +3586,7 @@ mod tests {
                 kind: ManagedFunctionKind::NRCellCU,
                 id: "cu-cell-1".into(),
                 administrative_state: Some("SHUTTINGDOWN".into()),
-                gpu_accelerator_profile: None,
-                ai_rrm_policy_id: None,
+                ..Default::default()
             }],
             "ric-xapp-es",
             WriterOrigin::E2Xapp,
@@ -3376,15 +3614,13 @@ mod tests {
                     kind: ManagedFunctionKind::NRCellCU,
                     id: "cu-cell-1".into(),
                     administrative_state: Some("LOCKED".into()),
-                    gpu_accelerator_profile: None,
-                    ai_rrm_policy_id: None,
+                    ..Default::default()
                 },
                 ObjectEdit {
                     kind: ManagedFunctionKind::NRCellDU,
                     id: "cell-1".into(),
                     administrative_state: Some("LOCKED".into()),
-                    gpu_accelerator_profile: None,
-                    ai_rrm_policy_id: None,
+                    ..Default::default()
                 },
             ],
             "smo",

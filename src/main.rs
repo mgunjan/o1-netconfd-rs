@@ -4,6 +4,7 @@ use anyhow::Result;
 use clap::Parser;
 use o1_netconfd_rs::datastore::{self, DatastoreEngine, PersistedStore};
 use o1_netconfd_rs::nacm::NacmConfig;
+use o1_netconfd_rs::sdk::spawn_6g_fleet;
 use o1_netconfd_rs::southbound::UnixSocketSouthboundBus;
 use o1_netconfd_rs::{ssh, tls};
 use std::collections::HashMap;
@@ -76,6 +77,14 @@ struct Cli {
     /// Optional Unix-domain socket path for two-phase (`validate -> apply -> abort`) southbound radio/simulator bus (`OCUDU` / `nextgsim`, #7)
     #[arg(long)]
     southbound_sock: Option<PathBuf>,
+
+    /// Multi-node 6G Fleet Simulator mode: spawn N isolated O1 nodes (AI-RAN + LEO NTN + 6G ISAC) in one process
+    #[arg(long)]
+    fleet: Option<usize>,
+
+    /// Optional JSON output path for `--fleet` node manifest
+    #[arg(long)]
+    fleet_manifest: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -114,6 +123,29 @@ async fn main() -> Result<()> {
         if let Some((u, p)) = entry.split_once(':') {
             user_map.insert(u.to_string(), p.to_string());
         }
+    }
+
+    if let Some(fleet_count) = cli.fleet {
+        let (host, port_str) = cli
+            .listen
+            .rsplit_once(':')
+            .unwrap_or(("127.0.0.1", "18830"));
+        let base_port: u16 = port_str.parse().unwrap_or(18830);
+        let root_dir = cli
+            .state_file
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("/tmp/o1-fleet"));
+        let fleet = spawn_6g_fleet(root_dir, host, base_port, fleet_count, user_map).await?;
+        if let Some(ref mf) = cli.fleet_manifest {
+            fs::write(mf, serde_json::to_vec_pretty(&fleet.nodes)?)?;
+        }
+        tracing::info!(
+            nodes = fleet.nodes.len(),
+            first = ?fleet.nodes.first().map(|n| n.ssh_addr),
+            "6G Fleet Simulator (AI-RAN + LEO NTN + ISAC) running"
+        );
+        tokio::signal::ctrl_c().await?;
+        return Ok(());
     }
 
     let engine = DatastoreEngine::open(&cli.state_file, cli.strict_persist_owner)?;

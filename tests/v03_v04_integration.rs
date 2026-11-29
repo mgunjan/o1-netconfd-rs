@@ -519,6 +519,14 @@ async fn issue7_unix_socket_two_phase_southbound_bus_and_nmda_operational_t4() {
                                         prb_used_pct: 71,
                                         active_ues: 64,
                                     }],
+                                    feeder_link_state: None,
+                                    rtt_ms: None,
+                                    doppler_shift_hz: None,
+                                    battery_soc_pct: None,
+                                    active_targets: None,
+                                    range_resolution_cm: None,
+                                    velocity_resolution_cms: None,
+                                    sensing_confidence_pct: None,
                                     last_error: None,
                                 })
                                 .collect();

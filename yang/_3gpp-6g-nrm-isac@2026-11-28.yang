@@ -1,0 +1,71 @@
+module _3gpp-6g-nrm-isac {
+  yang-version 1.1;
+  namespace "urn:3gpp:sa5:_3gpp-6g-nrm-isac";
+  prefix isac6g;
+
+  revision 2026-11-28 {
+    description "3GPP Rel-20 / ETSI ISG ISAC 6G Integrated Sensing and Communications (ISAC) NRM.";
+  }
+
+  container ManagedElement {
+    list ISACFunction {
+      key "id";
+      leaf id {
+        type string;
+      }
+      container attributes {
+        leaf administrativeState {
+          type enumeration {
+            enum LOCKED;
+            enum UNLOCKED;
+            enum SHUTTINGDOWN;
+          }
+        }
+        leaf sensingMode {
+          type enumeration {
+            enum DISABLED;
+            enum MONOSTATIC;
+            enum BISTATIC;
+            enum MULTISTATIC_NTN;
+          }
+        }
+        leaf sensingWaveform {
+          type enumeration {
+            enum OFDM_JOINT;
+            enum OTFS;
+            enum FMCW_HYBRID;
+          }
+        }
+        leaf sensingPrbBudgetPct {
+          type uint32;
+        }
+        leaf privacyMaskId {
+          type string;
+        }
+        leaf operationalState {
+          config false;
+          type enumeration {
+            enum ENABLED;
+            enum DISABLED;
+          }
+        }
+        leaf activeTargets {
+          config false;
+          type uint32;
+        }
+        leaf rangeResolutionCm {
+          config false;
+          type uint32;
+        }
+        leaf velocityResolutionCms {
+          config false;
+          type uint32;
+        }
+        leaf sensingConfidencePct {
+          config false;
+          type uint32;
+        }
+      }
+    }
+  }
+}

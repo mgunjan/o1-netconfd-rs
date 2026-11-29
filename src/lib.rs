@@ -1,13 +1,20 @@
-//! `o1-netconfd-rs` library exports for unit and wire-level integration testing.
+//! `o1-netconfd-rs` — Memory-safe, crash-consistent Rust O-RAN O1 / M-Plane / 6G NETCONF server
+//! and multi-node fleet simulator with built-in causal write provenance (`RFC 6470`/`5277`/`7952`),
+//! YANG 1.1 validation (`RFC 8525`/`6022`), YANG-Push (`RFC 8639`/`8641`), Mutual TLS 1.3 + Call Home
+//! + SPIFFE NACM (`RFC 7589`/`8071`/`8341`), and a two-phase NMDA `<operational>` southbound radio bus
+//! across Terrestrial O-RAN, GPU AI-RAN (`O-CU`/`O-DU`), 6G Regenerative NTN, and 6G ISAC.
 
 pub mod datastore;
 pub mod fault_proxy;
 pub mod framing;
 pub mod nacm;
 pub mod rpc;
+pub mod sdk;
 pub mod southbound;
 pub mod ssh;
 pub mod tls;
 pub mod ves;
 pub mod yang;
 pub mod yang_push;
+
+pub use sdk::{spawn_6g_fleet, FleetNodeArchetype, O1Server, O1ServerBuilder, RunningFleet};
