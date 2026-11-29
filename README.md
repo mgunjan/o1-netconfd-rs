@@ -4,6 +4,8 @@
 
 Replace 4 C libraries (`libyang` + `sysrepo` + `libnetconf2` + `netopeer2`) and fragile POSIX `/dev/shm` shared-memory locks with **one memory-safe Rust crate (`o1-netconfd-rs`)** or a **<5 MB sidecar binary** featuring ACID `redb` crash recovery and built-in **AI-agent causal write provenance**.
 
+![o1-netconfd-rs Single-Process 6G Fleet Simulator & Mission-Control Visualizer](docs/fig_6g_fleet_visualizer.jpg)
+
 ---
 
 ## Why Adopt `o1-netconfd-rs`?
