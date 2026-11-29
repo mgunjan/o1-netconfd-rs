@@ -75,6 +75,14 @@ const EMBEDDED_MODULES: &[(&str, &str)] = &[
         include_str!("../yang/mgunjan-nrcellcu@2026-11-27.yang"),
     ),
     (
+        "mgunjan-6g-ntn@2026-11-29.yang",
+        include_str!("../yang/mgunjan-6g-ntn@2026-11-29.yang"),
+    ),
+    (
+        "mgunjan-6g-isac@2026-11-29.yang",
+        include_str!("../yang/mgunjan-6g-isac@2026-11-29.yang"),
+    ),
+    (
         "mgunjan-sync-example@2026-11-27.yang",
         include_str!("../yang/mgunjan-sync-example@2026-11-27.yang"),
     ),

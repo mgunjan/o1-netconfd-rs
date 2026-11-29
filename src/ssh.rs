@@ -605,7 +605,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ssh_wire_concurrent_ocu_odu_confirmed_commits_gpu_profile_and_restart_rollback() {
+    async fn ssh_wire_concurrent_ocu_odu_confirmed_commits_and_restart_rollback() {
         let dir = tempdir().unwrap();
         let state_path = dir.path().join("ocu_wire_state.json");
         let mut users = HashMap::new();

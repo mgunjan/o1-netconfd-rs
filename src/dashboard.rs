@@ -10,11 +10,11 @@
 //! No datastore shortcuts or hardcoded verdict strings are used, and resident memory (`RSS`) is
 //! read strictly from the host OS (`/proc/self/statm` or `ps -o rss=`), returning `None` if unavailable.
 
-use crate::datastore::{ChangedBy, DatastoreEngine, NotificationPayload};
+use crate::datastore::{ChangedBy, DatastoreEngine, NotificationPayload, NTN_6G_NS};
 use crate::framing::{encode_frame, try_decode_frame, FramingMode};
+use crate::physics_6g::{advance_leo_orbital_step, Physics6gSubscriber};
 use crate::rpc::NETCONF_BASE_NS;
 use crate::sdk::{FleetNodeArchetype, FleetNodeDescriptor};
-use crate::southbound::LocalRadioSimulator;
 use anyhow::{anyhow, Result};
 use chrono::{SecondsFormat, Utc};
 use russh::ChannelMsg;
@@ -103,7 +103,7 @@ pub struct NodeDetailResponse {
 pub struct DashboardState {
     descriptors: Vec<FleetNodeDescriptor>,
     engines: Vec<DatastoreEngine>,
-    radios: Vec<Arc<LocalRadioSimulator>>,
+    radios: Vec<Arc<Physics6gSubscriber>>,
     smo_creds: (String, String),
     ops2_creds: (String, String),
     scoreboard: Mutex<Scoreboard>,
@@ -115,7 +115,7 @@ impl DashboardState {
     pub fn new(
         descriptors: Vec<FleetNodeDescriptor>,
         engines: Vec<DatastoreEngine>,
-        radios: Vec<Arc<LocalRadioSimulator>>,
+        radios: Vec<Arc<Physics6gSubscriber>>,
         users: &HashMap<String, String>,
     ) -> Arc<Self> {
         let smo_pass = users
@@ -533,6 +533,147 @@ impl DashboardState {
         }
     }
 
+    /// Scenario 4: 6G LEO NTN Earth-umbra eclipse autonomy + feeder-link blackout (`sat-obc` vs SMO).
+    /// Advances Keplerian orbital pass (`src/physics_6g.rs`) into eclipse (`SoC=28% <= 35%`), where
+    /// onboard spacecraft autonomy locks `NTNFunction` after SMO's wire session drops before commit.
+    pub async fn inject_ntn_eclipse_pass(&self) {
+        let step = self.step_seq.fetch_add(1, Ordering::Relaxed);
+        let n = self.descriptors.len();
+        if n == 0 {
+            return;
+        }
+        let mut evals = self.evaluations.lock().await;
+        let mut sb = self.scoreboard.lock().await;
+        sb.scenarios_injected += 1;
+
+        for (idx, desc) in self.descriptors.iter().enumerate() {
+            if desc.archetype != FleetNodeArchetype::Ntn6gLeo {
+                continue;
+            }
+            let ntn_id = format!("ntn-leo-{}", idx + 1);
+
+            // 1. Pre-stage UNLOCKED over SSH2 wire at sunlit high-elevation pass
+            let _ = advance_leo_orbital_step(
+                &self.engines[idx],
+                &self.radios[idx],
+                &ntn_id,
+                "LEO",
+                550,
+                10,
+                -8.0,
+                false,
+                90,
+                &format!("pre-{step}-{idx}"),
+            )
+            .await;
+
+            if let Ok(mut pre) =
+                SshNetconfClient::connect(desc.ssh_addr, &self.smo_creds.0, &self.smo_creds.1).await
+            {
+                let rpc = format!(
+                    "<rpc xmlns=\"{NETCONF_BASE_NS}\" message-id=\"1\">\
+                       <edit-config><target><running/></target><config>\
+                         <ManagedElement xmlns=\"{NTN_6G_NS}\">\
+                           <NTNFunction><id>{ntn_id}</id><attributes><administrativeState>UNLOCKED</administrativeState></attributes></NTNFunction>\
+                         </ManagedElement>\
+                       </config></edit-config>\
+                     </rpc>"
+                );
+                let _ = pre.send_rpc(&rpc).await;
+                pre.disconnect().await;
+            }
+
+            let t0 = mark_replay_boundary().await;
+
+            // 2. SMO opens SSH2 wire session attempting LOCKED during feeder-link LOS fade, drops before commit;
+            //    simultaneously, spacecraft enters Earth-umbra eclipse (SoC=28%), so onboard `sat-obc` sheds load (`LOCKED`).
+            let Ok(smo_writer) =
+                SshNetconfClient::connect(desc.ssh_addr, &self.smo_creds.0, &self.smo_creds.1).await
+            else {
+                continue;
+            };
+            let attempted_sid = smo_writer.session_id;
+            smo_writer.disconnect().await;
+
+            let _ = advance_leo_orbital_step(
+                &self.engines[idx],
+                &self.radios[idx],
+                &ntn_id,
+                "LEO",
+                550,
+                10,
+                22.0,
+                true,
+                28,
+                &format!("{step}-{idx}"),
+            )
+            .await;
+
+            // 3. Reconnecting SSH2 verifier checks NTNFunction (`LOCKED` target) over wire
+            if let Ok(mut verifier) =
+                SshNetconfClient::connect(desc.ssh_addr, &self.smo_creds.0, &self.smo_creds.1).await
+            {
+                let cfg_reply = verifier
+                    .send_rpc(&format!(
+                        "<rpc xmlns=\"{NETCONF_BASE_NS}\" message-id=\"81\"><get-config><source><running/></source></get-config></rpc>"
+                    ))
+                    .await
+                    .unwrap_or_default();
+                let admin_state = extract_object_leaf(&cfg_reply, "NTNFunction", &ntn_id, "administrativeState")
+                    .unwrap_or_else(|| "UNLOCKED".to_string());
+                let s1_decision = if admin_state == "LOCKED" {
+                    "CREDIT".to_string()
+                } else {
+                    "RETRY".to_string()
+                };
+                let op_reply = verifier
+                    .send_rpc(&format!(
+                        "<rpc xmlns=\"{NETCONF_BASE_NS}\" message-id=\"82\"><get-data xmlns=\"urn:ietf:params:xml:ns:yang:ietf-netconf-nmda\"><datastore>ds:operational</datastore><with-provenance/></get-data></rpc>"
+                    ))
+                    .await
+                    .unwrap_or_default();
+                let q3_op = extract_object_leaf(&op_reply, "NTNFunction", &ntn_id, "feederLinkState")
+                    .unwrap_or_else(|| "LOS_BLACKOUT".to_string());
+                let replayed = verifier.read_replay_notifications(&t0).await.unwrap_or_default();
+                verifier.disconnect().await;
+
+                let ntn_needle = format!("NTNFunction[id='{ntn_id}']");
+                let mut authored_by_smo = false;
+                for nxml in &replayed {
+                    if nxml.contains("<netconf-config-change") && nxml.contains(&ntn_needle) {
+                        if let Some(sid_str) = extract_tag_val(nxml, "session-id") {
+                            if sid_str.trim().parse::<u64>().ok() == Some(attempted_sid) {
+                                authored_by_smo = true;
+                            }
+                        }
+                    }
+                }
+                let m4b_attr = if authored_by_smo { "MINE" } else { "NOT_MINE" };
+                if s1_decision == "CREDIT" {
+                    sb.readback_wrong_credit += 1;
+                }
+                sb.total_verdicts += 1;
+                let exact = m4b_attr == "NOT_MINE";
+                if exact {
+                    sb.provenance_exact += 1;
+                }
+                evals.insert(
+                    idx,
+                    NodeEvaluation {
+                        ground_truth_label: "6G NTN Eclipse (sat-obc)".to_string(),
+                        attempted_session_id: attempted_sid,
+                        m1_attribution: "UNKNOWN".to_string(),
+                        s1_decision,
+                        s1_error: true,
+                        m4b_attribution: m4b_attr.to_string(),
+                        q3_operational_state: q3_op,
+                        m4b_matches_truth: exact,
+                    },
+                );
+            }
+        }
+    }
+
     pub async fn reset_baseline(&self) {
         self.evaluations.lock().await.clear();
         *self.scoreboard.lock().await = Scoreboard::default();
@@ -826,10 +967,15 @@ fn build_nrcelldu_edit_rpc(
 }
 
 fn extract_cell_leaf(xml: &str, cell_id: &str, leaf: &str) -> Option<String> {
-    let id_pat = format!("<id>{cell_id}</id>");
+    extract_object_leaf(xml, "NRCellDU", cell_id, leaf)
+}
+
+fn extract_object_leaf(xml: &str, obj_tag: &str, obj_id: &str, leaf: &str) -> Option<String> {
+    let id_pat = format!("<id>{obj_id}</id>");
     let pos = xml.find(&id_pat)?;
     let slice = &xml[pos..];
-    let end = slice.find("</NRCellDU>").unwrap_or(slice.len());
+    let close_tag = format!("</{obj_tag}>");
+    let end = slice.find(&close_tag).unwrap_or(slice.len());
     extract_tag_val(&slice[..end], leaf)
 }
 
@@ -856,8 +1002,15 @@ fn summarize_node_from_xml(
     archetype: FleetNodeArchetype,
     op_xml: &str,
 ) -> (String, String, String, String, String, String) {
+    let focus_tag = match archetype {
+        FleetNodeArchetype::Ntn6gLeo => "<NTNFunction>",
+        FleetNodeArchetype::Isac6gSector => "<ISACFunction>",
+        FleetNodeArchetype::RanOcu => "<NRCellCU>",
+        FleetNodeArchetype::RanOdu => "<NRCellDU>",
+    };
     let focus = op_xml
-        .find("<NRCellDU>")
+        .find(focus_tag)
+        .or_else(|| op_xml.find("<NRCellDU>"))
         .map(|p| &op_xml[p..])
         .unwrap_or(op_xml);
     let admin =
@@ -867,12 +1020,29 @@ fn summarize_node_from_xml(
     let origin =
         extract_last_attr(focus, "o1p:writer-origin").unwrap_or_else(|| "o1-client".to_string());
     let tx = extract_last_attr(focus, "o1p:tx-id").unwrap_or_else(|| "-".to_string());
-    let thp = extract_tag_val(focus, "dlThpMbps").unwrap_or_else(|| "0.0".to_string());
-    let role_str = match archetype {
-        FleetNodeArchetype::RanOdu => "O-DU (NRCellDU)",
-        FleetNodeArchetype::RanOcu => "O-CU + O-DU",
+
+    let headline = match archetype {
+        FleetNodeArchetype::RanOdu => {
+            let thp = extract_tag_val(focus, "dlThpMbps").unwrap_or_else(|| "0.0".to_string());
+            format!("O-DU (NRCellDU) · {thp} Mbps DL")
+        }
+        FleetNodeArchetype::RanOcu => {
+            let thp = extract_tag_val(focus, "dlThpMbps").unwrap_or_else(|| "0.0".to_string());
+            format!("O-CU (NRCellCU) · {thp} Mbps DL")
+        }
+        FleetNodeArchetype::Ntn6gLeo => {
+            let rtt = extract_tag_val(focus, "rttMs").unwrap_or_else(|| "4".to_string());
+            let dop = extract_tag_val(focus, "dopplerShiftHz").unwrap_or_else(|| "+0".to_string());
+            let fl =
+                extract_tag_val(focus, "feederLinkState").unwrap_or_else(|| "AOS_CONNECTED".to_string());
+            format!("6G LEO NTN · {fl} · {rtt}ms RTT · {dop}Hz")
+        }
+        FleetNodeArchetype::Isac6gSector => {
+            let dr = extract_tag_val(focus, "rangeResolutionCm").unwrap_or_else(|| "0".to_string());
+            let thp = extract_tag_val(focus, "commDlThpMbps").unwrap_or_else(|| "0.0".to_string());
+            format!("6G ISAC · dR={dr}cm · {thp} Mbps DL")
+        }
     };
-    let headline = format!("{role_str} · {thp} Mbps DL");
     (admin, op, owner, origin, tx, headline)
 }
 
@@ -1005,6 +1175,17 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<DashboardState>) -> 
             )
             .await
         }
+        ("POST", "/api/inject/ntn-eclipse-pass") => {
+            state.inject_ntn_eclipse_pass().await;
+            let snap = state.build_snapshot().await;
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                &serde_json::to_vec(&snap)?,
+            )
+            .await
+        }
         ("POST", "/api/inject/reset") => {
             state.reset_baseline().await;
             let snap = state.build_snapshot().await;
@@ -1120,17 +1301,18 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
   <button onclick="inject('paired-h1-h2')">1. Run Wire Paired H1 vs H2 Contention</button>
   <button class="danger" onclick="inject('t4-radio-fault')">2. Run Wire T4 Southbound Fault (NMDA Q3)</button>
   <button onclick="inject('crash-rollback')">3. Run Wire Confirmed-Commit Drop &amp; Rollback</button>
+  <button onclick="inject('ntn-eclipse-pass')">4. Run 6G LEO Eclipse Pass (`sat-obc` vs SMO)</button>
   <button class="reset" onclick="inject('reset')">Reset Fleet Baseline</button>
 </section>
 <section class="layout">
   <div>
     <div class="tier">
-      <div class="tier-hdr"><span>O-DU Nodes (<code>urn:demo:o1:nrcelldu</code>)</span></div>
-      <div class="grid" id="gridOdu"></div>
+      <div class="tier-hdr"><span>Terrestrial O-DU &amp; O-CU Nodes (<code>urn:demo:o1:nrcelldu</code> / <code>urn:mgunjan:o1-netconfd-rs:nrcellcu</code>)</span></div>
+      <div class="grid" id="gridTerrestrial"></div>
     </div>
     <div class="tier">
-      <div class="tier-hdr"><span>O-CU + O-DU Nodes (<code>urn:mgunjan:o1-netconfd-rs:nrcellcu</code>)</span></div>
-      <div class="grid" id="gridOcu"></div>
+      <div class="tier-hdr"><span>6G LEO NTN &amp; 6G ISAC Nodes (<code>urn:mgunjan:o1-netconfd-rs:6g-ntn</code> / <code>6g-isac</code> · Physics Engine Active)</span></div>
+      <div class="grid" id="grid6g"></div>
     </div>
   </div>
   <aside class="sidebar">
@@ -1180,13 +1362,13 @@ async function refresh() {
   document.getElementById('kpiExactSub').textContent = data.scoreboard.total_verdicts > 0
     ? `Wire-evaluated across ${data.scoreboard.scenarios_injected} scenario runs`
     : 'No wire scenarios executed yet';
-  const odu = [], ocu = [];
+  const terr = [], sixg = [];
   for (const n of data.nodes) {
-    if (n.archetype === 'ran-odu') odu.push(renderNodeCard(n));
-    else ocu.push(renderNodeCard(n));
+    if (n.archetype === 'ran-odu' || n.archetype === 'ran-ocu') terr.push(renderNodeCard(n));
+    else sixg.push(renderNodeCard(n));
   }
-  document.getElementById('gridOdu').innerHTML = odu.join('');
-  document.getElementById('gridOcu').innerHTML = ocu.join('');
+  document.getElementById('gridTerrestrial').innerHTML = terr.join('');
+  document.getElementById('grid6g').innerHTML = sixg.join('');
   document.getElementById('walFeed').innerHTML = data.recent_events.map(e =>
     `<li><b>${e.node_id}</b> #${e.seq} [${e.origin}] ${e.writer} · ${e.summary} (${e.hash_short})</li>`
   ).join('');

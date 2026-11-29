@@ -1,0 +1,70 @@
+module mgunjan-6g-isac {
+  yang-version 1.1;
+  namespace "urn:mgunjan:o1-netconfd-rs:6g-isac";
+  prefix mgisac;
+
+  revision 2026-11-29 {
+    description
+      "Author-namespaced 6G Integrated Sensing and Communications (ISAC) YANG 1.1
+       research schema for o1-netconfd-rs, backed by the executable OFDM radar
+       resolution and comm-sensing PRB conservation engine in src/physics_6g.rs.
+       Not a normative 3GPP SA5 or O-RAN module.";
+  }
+
+  container ManagedElement {
+    list ISACFunction {
+      key "id";
+      leaf id {
+        type string;
+      }
+      container attributes {
+        leaf administrativeState {
+          type enumeration {
+            enum LOCKED;
+            enum UNLOCKED;
+            enum SHUTTINGDOWN;
+          }
+        }
+        leaf sensingMode {
+          type enumeration {
+            enum DISABLED;
+            enum MONOSTATIC;
+            enum BISTATIC;
+          }
+        }
+        leaf bandwidthMhz {
+          type uint32;
+        }
+        leaf carrierFreqGhz {
+          type uint32;
+        }
+        leaf sensingPrbBudgetPct {
+          type uint32;
+        }
+        leaf operationalState {
+          config false;
+          type enumeration {
+            enum ENABLED;
+            enum DISABLED;
+          }
+        }
+        leaf rangeResolutionCm {
+          config false;
+          type uint32;
+        }
+        leaf velocityResolutionCms {
+          config false;
+          type uint32;
+        }
+        leaf commDlThpMbps {
+          config false;
+          type string;
+        }
+        leaf trackedTargets {
+          config false;
+          type uint32;
+        }
+      }
+    }
+  }
+}

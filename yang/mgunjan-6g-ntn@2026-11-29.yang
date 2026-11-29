@@ -1,0 +1,85 @@
+module mgunjan-6g-ntn {
+  yang-version 1.1;
+  namespace "urn:mgunjan:o1-netconfd-rs:6g-ntn";
+  prefix mgntn;
+
+  revision 2026-11-29 {
+    description
+      "Author-namespaced 6G Non-Terrestrial Network (NTN) YANG 1.1 research schema
+       for o1-netconfd-rs, backed by the executable Keplerian orbital pass, Doppler,
+       and Earth-umbra eclipse autonomy engine in src/physics_6g.rs.
+       Not a normative 3GPP SA5 or O-RAN module.";
+  }
+
+  container ManagedElement {
+    list NTNFunction {
+      key "id";
+      leaf id {
+        type string;
+      }
+      container attributes {
+        leaf administrativeState {
+          type enumeration {
+            enum LOCKED;
+            enum UNLOCKED;
+            enum SHUTTINGDOWN;
+          }
+        }
+        leaf orbitType {
+          type enumeration {
+            enum LEO;
+            enum MEO;
+            enum GEO;
+          }
+        }
+        leaf altitudeKm {
+          type uint32;
+        }
+        leaf minElevationDeg {
+          type uint32;
+        }
+        leaf beamFootprintMode {
+          type enumeration {
+            enum EARTH_FIXED;
+            enum QUASI_EARTH_FIXED;
+            enum MOVING;
+          }
+        }
+        leaf operationalState {
+          config false;
+          type enumeration {
+            enum ENABLED;
+            enum DISABLED;
+          }
+        }
+        leaf feederLinkState {
+          config false;
+          type enumeration {
+            enum AOS_CONNECTED;
+            enum LOS_BLACKOUT;
+          }
+        }
+        leaf elevationDeg {
+          config false;
+          type string;
+        }
+        leaf slantRangeKm {
+          config false;
+          type uint32;
+        }
+        leaf rttMs {
+          config false;
+          type uint32;
+        }
+        leaf dopplerShiftHz {
+          config false;
+          type string;
+        }
+        leaf batterySocPct {
+          config false;
+          type uint32;
+        }
+      }
+    }
+  }
+}

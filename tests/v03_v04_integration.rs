@@ -519,6 +519,8 @@ async fn issue7_unix_socket_two_phase_southbound_bus_and_nmda_operational_t4() {
                                         prb_used_pct: 71,
                                         active_ues: 64,
                                     }],
+                                    ntn: None,
+                                    isac: None,
                                     last_error: None,
                                 })
                                 .collect();

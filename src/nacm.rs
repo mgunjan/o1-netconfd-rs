@@ -515,8 +515,8 @@ mod tests {
                             action: RuleAction::Permit,
                         },
                         NacmRule {
-                            name: "deny-cuup-gpu".to_string(),
-                            module_name: "_3gpp-nr-nrm-nrcellcu".to_string(),
+                            name: "deny-cuup-policy".to_string(),
+                            module_name: "mgunjan-nrcellcu".to_string(),
                             rpc_name: None,
                             path: Some("/ManagedElement/GNBCUUPFunction".to_string()),
                             access_operations: vec![AccessOp::All],
@@ -575,8 +575,8 @@ mod tests {
         assert!(nacm
             .check_write_path(
                 &smo_rapp,
-                "_3gpp-nr-nrm-nrcellcu",
-                "/_3gpp-nr-nrm-nrcellcu:ManagedElement/GNBCUUPFunction[id='cuup-1']/attributes/gpuAcceleratorProfile",
+                "mgunjan-nrcellcu",
+                "/mgunjan-nrcellcu:ManagedElement/GNBCUUPFunction[id='cuup-1']/attributes/rrmPolicyId",
                 AccessOp::Update
             )
             .is_err());

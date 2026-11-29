@@ -17,6 +17,8 @@ use tokio::sync::{broadcast, Mutex};
 pub const DEMO_NS: &str = "urn:demo:o1:nrcelldu";
 pub const ODU_EXT_NS: &str = "urn:mgunjan:o1-netconfd-rs:nrcelldu";
 pub const OCU_NRM_NS: &str = "urn:mgunjan:o1-netconfd-rs:nrcellcu";
+pub const NTN_6G_NS: &str = "urn:mgunjan:o1-netconfd-rs:6g-ntn";
+pub const ISAC_6G_NS: &str = "urn:mgunjan:o1-netconfd-rs:6g-isac";
 pub const PROVENANCE_NS: &str = "urn:mgunjan:o1-netconfd-rs:provenance:1.0";
 pub const NOTIF_WRAP_NS: &str = "urn:ietf:params:xml:ns:netconf:notification:1.0";
 pub const REPLAY_MOD_NS: &str = "urn:ietf:params:xml:ns:netmod:notification";
@@ -52,6 +54,14 @@ pub struct NetconfError {
     pub error_tag: &'static str,
     pub message: String,
 }
+
+impl std::fmt::Display for NetconfError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "[{}/{}] {}", self.error_type, self.error_tag, self.message)
+    }
+}
+
+impl std::error::Error for NetconfError {}
 
 impl NetconfError {
     pub fn invalid_value(msg: impl Into<String>) -> Self {
@@ -111,7 +121,7 @@ pub enum ChangedBy {
     },
 }
 
-/// Origin control loop that authored a configuration transition on shared RAN cells.
+/// Origin control loop that authored a configuration transition on shared RAN / 6G functions.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum WriterOrigin {
@@ -121,6 +131,8 @@ pub enum WriterOrigin {
     E2Xapp,
     RanController,
     PlatformController,
+    SatObcAutonomy,
+    IsacSensingScheduler,
 }
 
 impl WriterOrigin {
@@ -131,6 +143,8 @@ impl WriterOrigin {
             Self::E2Xapp => "e2-xapp",
             Self::RanController => "ran-controller",
             Self::PlatformController => "platform-controller",
+            Self::SatObcAutonomy => "sat-obc",
+            Self::IsacSensingScheduler => "isac-scheduler",
         }
     }
 
@@ -143,18 +157,22 @@ impl WriterOrigin {
             "platform-controller" | "platform_controller" | "platform" => {
                 Some(Self::PlatformController)
             }
+            "sat-obc" | "sat_obc" | "obc" => Some(Self::SatObcAutonomy),
+            "isac-scheduler" | "isac_scheduler" | "isac" => Some(Self::IsacSensingScheduler),
             _ => None,
         }
     }
 }
 
-/// Supported O-DU and O-CU managed cell functions (`GNBCUCPFunction`, `GNBCUUPFunction`, `NRCellCU`, `NRCellDU`).
+/// Supported O-DU, O-CU, 6G NTN, and 6G ISAC managed functions.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ManagedFunctionKind {
     GNBCUCPFunction,
     GNBCUUPFunction,
     NRCellCU,
     NRCellDU,
+    NTNFunction,
+    ISACFunction,
 }
 
 impl ManagedFunctionKind {
@@ -164,12 +182,16 @@ impl ManagedFunctionKind {
             Self::GNBCUUPFunction => "GNBCUUPFunction",
             Self::NRCellCU => "NRCellCU",
             Self::NRCellDU => "NRCellDU",
+            Self::NTNFunction => "NTNFunction",
+            Self::ISACFunction => "ISACFunction",
         }
     }
 
     pub fn module_prefix(&self) -> &'static str {
         match self {
             Self::NRCellDU => "/demo-nrcelldu:managed-element",
+            Self::NTNFunction => "/mgunjan-6g-ntn:ManagedElement",
+            Self::ISACFunction => "/mgunjan-6g-isac:ManagedElement",
             _ => "/mgunjan-nrcellcu:ManagedElement",
         }
     }
@@ -177,6 +199,8 @@ impl ManagedFunctionKind {
     pub fn yang_module_name(&self) -> &'static str {
         match self {
             Self::NRCellDU => "demo-nrcelldu",
+            Self::NTNFunction => "mgunjan-6g-ntn",
+            Self::ISACFunction => "mgunjan-6g-isac",
             _ => "mgunjan-nrcellcu",
         }
     }
@@ -184,21 +208,39 @@ impl ManagedFunctionKind {
     pub fn xml_namespace(&self) -> &'static str {
         match self {
             Self::NRCellDU => DEMO_NS,
+            Self::NTNFunction => NTN_6G_NS,
+            Self::ISACFunction => ISAC_6G_NS,
             _ => OCU_NRM_NS,
         }
     }
 }
 
-/// Managed configuration attributes on O-DU and O-CU functions.
+/// Managed configuration attributes on O-DU, O-CU, 6G NTN, and 6G ISAC functions.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ManagedAttributes {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub administrative_state: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rrm_policy_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orbit_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub altitude_km: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_elevation_deg: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beam_footprint_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensing_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bandwidth_mhz: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carrier_freq_ghz: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensing_prb_budget_pct: Option<u32>,
 }
 
-/// Persisted managed function record (`GNBCUCPFunction`, `GNBCUUPFunction`, `NRCellCU`).
+/// Persisted managed function record (`GNBCUCPFunction`, `GNBCUUPFunction`, `NRCellCU`, `NTNFunction`, `ISACFunction`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CuObjectRecord {
     pub kind: ManagedFunctionKind,
@@ -216,7 +258,7 @@ pub struct GenericXmlRecord {
     pub provenance: LeafProvenance,
 }
 
-/// Parsed edit payload targeting an O-DU or O-CU managed function.
+/// Parsed edit payload targeting an O-DU, O-CU, 6G NTN, or 6G ISAC managed function.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ObjectEdit {
     pub kind: ManagedFunctionKind,
@@ -225,6 +267,22 @@ pub struct ObjectEdit {
     pub administrative_state: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rrm_policy_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orbit_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub altitude_km: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_elevation_deg: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beam_footprint_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensing_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bandwidth_mhz: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carrier_freq_ghz: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensing_prb_budget_pct: Option<u32>,
 }
 
 impl Default for ObjectEdit {
@@ -240,6 +298,14 @@ impl ObjectEdit {
             id: id.into(),
             administrative_state: None,
             rrm_policy_id: None,
+            orbit_type: None,
+            altitude_km: None,
+            min_elevation_deg: None,
+            beam_footprint_mode: None,
+            sensing_mode: None,
+            bandwidth_mhz: None,
+            carrier_freq_ghz: None,
+            sensing_prb_budget_pct: None,
         }
     }
 }
@@ -680,7 +746,7 @@ impl DatastoreEngine {
             )),
             nacm: Arc::new(crate::nacm::NacmEngine::permissive()),
             southbound: Arc::new(tokio::sync::RwLock::new(Arc::new(
-                crate::southbound::LocalRadioSimulator::new(),
+                crate::physics_6g::Physics6gSubscriber::new(),
             ))),
         };
 
@@ -1400,6 +1466,7 @@ impl DatastoreEngine {
                 // Phase 1 Southbound (`validate`) BEFORE durable `redb` commit!
                 let sb = self.southbound.read().await.clone();
                 let sb_req = build_southbound_request(
+                    &staged.persisted,
                     edits,
                     staged.persisted.commit_seq + 1,
                     username,
@@ -1469,7 +1536,7 @@ impl DatastoreEngine {
         }
     }
 
-    /// Apply a southbound E2 xApp or on-GPU dApp state sync to `running` with explicit `writer_origin`.
+    /// Apply a southbound E2 xApp or onboard autonomous controller state sync to `running` with explicit `writer_origin`.
     pub async fn apply_southbound_sync(
         &self,
         edits: &[ObjectEdit],
@@ -2162,7 +2229,16 @@ fn leaf_prov_key(kind: ManagedFunctionKind, id: &str, attr: &str) -> String {
 }
 
 fn has_any_edit_leaf(edit: &ObjectEdit) -> bool {
-    edit.administrative_state.is_some() || edit.rrm_policy_id.is_some()
+    edit.administrative_state.is_some()
+        || edit.rrm_policy_id.is_some()
+        || edit.orbit_type.is_some()
+        || edit.altitude_km.is_some()
+        || edit.min_elevation_deg.is_some()
+        || edit.beam_footprint_mode.is_some()
+        || edit.sensing_mode.is_some()
+        || edit.bandwidth_mhz.is_some()
+        || edit.carrier_freq_ghz.is_some()
+        || edit.sensing_prb_budget_pct.is_some()
 }
 
 fn validate_object_edit(edit: &ObjectEdit) -> Result<(), NetconfError> {
@@ -2184,6 +2260,34 @@ fn validate_object_edit(edit: &ObjectEdit) -> Result<(), NetconfError> {
     if let Some(ref policy_id) = edit.rrm_policy_id {
         if policy_id.trim().is_empty() {
             return Err(NetconfError::invalid_value("rrmPolicyId must not be empty"));
+        }
+    }
+    if let Some(ref orbit) = edit.orbit_type {
+        if !matches!(orbit.as_str(), "LEO" | "MEO" | "GEO") {
+            return Err(NetconfError::invalid_value(format!(
+                "Invalid orbitType: {orbit}"
+            )));
+        }
+    }
+    if let Some(ref fp) = edit.beam_footprint_mode {
+        if !matches!(fp.as_str(), "EARTH_FIXED" | "QUASI_EARTH_FIXED" | "MOVING") {
+            return Err(NetconfError::invalid_value(format!(
+                "Invalid beamFootprintMode: {fp}"
+            )));
+        }
+    }
+    if let Some(ref sm) = edit.sensing_mode {
+        if !matches!(sm.as_str(), "DISABLED" | "MONOSTATIC" | "BISTATIC") {
+            return Err(NetconfError::invalid_value(format!(
+                "Invalid sensingMode: {sm}"
+            )));
+        }
+    }
+    if let Some(pct) = edit.sensing_prb_budget_pct {
+        if pct > 100 {
+            return Err(NetconfError::invalid_value(format!(
+                "Invalid sensingPrbBudgetPct: {pct} (must be 0..=100)"
+            )));
         }
     }
     Ok(())
@@ -2286,6 +2390,14 @@ fn apply_ext_fields_candidate(
     }
     set_opt!(administrative_state, "administrativeState");
     set_opt!(rrm_policy_id, "rrmPolicyId");
+    set_opt!(orbit_type, "orbitType");
+    set_opt!(altitude_km, "altitudeKm");
+    set_opt!(min_elevation_deg, "minElevationDeg");
+    set_opt!(beam_footprint_mode, "beamFootprintMode");
+    set_opt!(sensing_mode, "sensingMode");
+    set_opt!(bandwidth_mhz, "bandwidthMhz");
+    set_opt!(carrier_freq_ghz, "carrierFreqGhz");
+    set_opt!(sensing_prb_budget_pct, "sensingPrbBudgetPct");
 }
 
 fn apply_ext_fields_running(
@@ -2317,6 +2429,14 @@ fn apply_ext_fields_running(
     }
     set_run!(administrative_state, "administrativeState");
     set_run!(rrm_policy_id, "rrmPolicyId");
+    set_run!(orbit_type, "orbitType");
+    set_run!(altitude_km, "altitudeKm");
+    set_run!(min_elevation_deg, "minElevationDeg");
+    set_run!(beam_footprint_mode, "beamFootprintMode");
+    set_run!(sensing_mode, "sensingMode");
+    set_run!(bandwidth_mhz, "bandwidthMhz");
+    set_run!(carrier_freq_ghz, "carrierFreqGhz");
+    set_run!(sensing_prb_budget_pct, "sensingPrbBudgetPct");
 }
 
 fn apply_edits_to_candidate(
@@ -2455,18 +2575,26 @@ fn push_attr_leaves(
     id: &str,
     attrs: &ManagedAttributes,
 ) {
-    if let Some(ref v) = attrs.administrative_state {
-        out.insert(
-            leaf_prov_key(kind, id, "administrativeState"),
-            (leaf_target_path(kind, id, "administrativeState"), Some(v.clone())),
-        );
+    macro_rules! push_str_leaf {
+        ($field:ident, $leaf:expr) => {
+            if let Some(ref v) = attrs.$field {
+                out.insert(
+                    leaf_prov_key(kind, id, $leaf),
+                    (leaf_target_path(kind, id, $leaf), Some(v.to_string())),
+                );
+            }
+        };
     }
-    if let Some(ref v) = attrs.rrm_policy_id {
-        out.insert(
-            leaf_prov_key(kind, id, "rrmPolicyId"),
-            (leaf_target_path(kind, id, "rrmPolicyId"), Some(v.clone())),
-        );
-    }
+    push_str_leaf!(administrative_state, "administrativeState");
+    push_str_leaf!(rrm_policy_id, "rrmPolicyId");
+    push_str_leaf!(orbit_type, "orbitType");
+    push_str_leaf!(altitude_km, "altitudeKm");
+    push_str_leaf!(min_elevation_deg, "minElevationDeg");
+    push_str_leaf!(beam_footprint_mode, "beamFootprintMode");
+    push_str_leaf!(sensing_mode, "sensingMode");
+    push_str_leaf!(bandwidth_mhz, "bandwidthMhz");
+    push_str_leaf!(carrier_freq_ghz, "carrierFreqGhz");
+    push_str_leaf!(sensing_prb_budget_pct, "sensingPrbBudgetPct");
 }
 
 fn collect_leaf_snapshot(
@@ -2649,20 +2777,28 @@ fn render_managed_attrs_xml(
     intended_attr: &str,
 ) -> String {
     let mut xml = String::new();
-    if let Some(ref val) = attrs.administrative_state {
-        let a = format_prov_attrs(provenance, &leaf_prov_key(kind, id, "administrativeState"));
-        xml.push_str(&format!(
-            "<administrativeState{intended_attr}{a}>{}</administrativeState>",
-            xml_escape(val)
-        ));
+    macro_rules! emit_str {
+        ($field:ident, $leaf:expr) => {
+            if let Some(ref val) = attrs.$field {
+                let a = format_prov_attrs(provenance, &leaf_prov_key(kind, id, $leaf));
+                xml.push_str(&format!(
+                    "<{tag}{intended_attr}{a}>{}</{tag}>",
+                    xml_escape(&val.to_string()),
+                    tag = $leaf,
+                ));
+            }
+        };
     }
-    if let Some(ref val) = attrs.rrm_policy_id {
-        let a = format_prov_attrs(provenance, &leaf_prov_key(kind, id, "rrmPolicyId"));
-        xml.push_str(&format!(
-            "<rrmPolicyId{intended_attr}{a}>{}</rrmPolicyId>",
-            xml_escape(val)
-        ));
-    }
+    emit_str!(administrative_state, "administrativeState");
+    emit_str!(rrm_policy_id, "rrmPolicyId");
+    emit_str!(orbit_type, "orbitType");
+    emit_str!(altitude_km, "altitudeKm");
+    emit_str!(min_elevation_deg, "minElevationDeg");
+    emit_str!(beam_footprint_mode, "beamFootprintMode");
+    emit_str!(sensing_mode, "sensingMode");
+    emit_str!(bandwidth_mhz, "bandwidthMhz");
+    emit_str!(carrier_freq_ghz, "carrierFreqGhz");
+    emit_str!(sensing_prb_budget_pct, "sensingPrbBudgetPct");
     xml
 }
 
@@ -2710,18 +2846,51 @@ fn check_edit_nacm(
     edit: &ObjectEdit,
 ) -> Result<(), NetconfError> {
     let module_name = edit.kind.yang_module_name();
-    if edit.administrative_state.is_some() {
-        let p = leaf_target_path(edit.kind, &edit.id, "administrativeState");
-        nacm.check_write_path(identity, module_name, &p, crate::nacm::AccessOp::Update)?;
+    macro_rules! chk {
+        ($field:ident, $leaf:expr) => {
+            if edit.$field.is_some() {
+                let p = leaf_target_path(edit.kind, &edit.id, $leaf);
+                nacm.check_write_path(identity, module_name, &p, crate::nacm::AccessOp::Update)?;
+            }
+        };
     }
-    if edit.rrm_policy_id.is_some() {
-        let p = leaf_target_path(edit.kind, &edit.id, "rrmPolicyId");
-        nacm.check_write_path(identity, module_name, &p, crate::nacm::AccessOp::Update)?;
-    }
+    chk!(administrative_state, "administrativeState");
+    chk!(rrm_policy_id, "rrmPolicyId");
+    chk!(orbit_type, "orbitType");
+    chk!(altitude_km, "altitudeKm");
+    chk!(min_elevation_deg, "minElevationDeg");
+    chk!(beam_footprint_mode, "beamFootprintMode");
+    chk!(sensing_mode, "sensingMode");
+    chk!(bandwidth_mhz, "bandwidthMhz");
+    chk!(carrier_freq_ghz, "carrierFreqGhz");
+    chk!(sensing_prb_budget_pct, "sensingPrbBudgetPct");
     Ok(())
 }
 
+fn change_item_from_attrs(
+    kind: ManagedFunctionKind,
+    id: &str,
+    attrs: &ManagedAttributes,
+) -> crate::southbound::SouthboundChangeItem {
+    crate::southbound::SouthboundChangeItem {
+        kind,
+        id: id.to_string(),
+        target_path: format!("{}/{}[id='{id}']", kind.module_prefix(), kind.xml_tag()),
+        administrative_state: attrs.administrative_state.clone(),
+        rrm_policy_id: attrs.rrm_policy_id.clone(),
+        orbit_type: attrs.orbit_type.clone(),
+        altitude_km: attrs.altitude_km,
+        min_elevation_deg: attrs.min_elevation_deg,
+        beam_footprint_mode: attrs.beam_footprint_mode.clone(),
+        sensing_mode: attrs.sensing_mode.clone(),
+        bandwidth_mhz: attrs.bandwidth_mhz,
+        carrier_freq_ghz: attrs.carrier_freq_ghz,
+        sensing_prb_budget_pct: attrs.sensing_prb_budget_pct,
+    }
+}
+
 fn build_southbound_request(
+    persisted: &PersistedStore,
     edits: &[ObjectEdit],
     commit_seq: u64,
     username: &str,
@@ -2730,12 +2899,28 @@ fn build_southbound_request(
 ) -> crate::southbound::SouthboundTxRequest {
     let changes = edits
         .iter()
-        .map(|e| crate::southbound::SouthboundChangeItem {
-            kind: e.kind,
-            id: e.id.clone(),
-            target_path: format!("{}/{}[id='{}']", e.kind.module_prefix(), e.kind.xml_tag(), e.id),
-            administrative_state: e.administrative_state.clone(),
-            rrm_policy_id: e.rrm_policy_id.clone(),
+        .map(|e| match e.kind {
+            ManagedFunctionKind::NRCellDU => {
+                let mut merged = persisted
+                    .running_du_ext
+                    .get(&e.id)
+                    .cloned()
+                    .unwrap_or_default();
+                merged.administrative_state = persisted
+                    .running_cells
+                    .get(&e.id)
+                    .cloned()
+                    .or_else(|| e.administrative_state.clone());
+                change_item_from_attrs(e.kind, &e.id, &merged)
+            }
+            kind => {
+                let merged = persisted
+                    .running_cu_objects
+                    .get(&cu_object_key(kind, &e.id))
+                    .map(|r| r.attrs.clone())
+                    .unwrap_or_default();
+                change_item_from_attrs(kind, &e.id, &merged)
+            }
         })
         .collect();
     build_southbound_request_from_items(changes, commit_seq, username, session_id, meta)
@@ -2775,25 +2960,18 @@ fn diff_southbound_changes(
         let du_changed = before_du.get(id) != Some(st)
             || before_du_ext.get(id) != after_du_ext.get(id);
         if du_changed {
-            let ext = after_du_ext.get(id);
-            items.push(crate::southbound::SouthboundChangeItem {
-                kind: ManagedFunctionKind::NRCellDU,
-                id: id.clone(),
-                target_path: format!("/demo-nrcelldu:managed-element/NRCellDU[id='{id}']"),
-                administrative_state: Some(st.clone()),
-                rrm_policy_id: ext.and_then(|x| x.rrm_policy_id.clone()),
-            });
+            let mut merged = after_du_ext.get(id).cloned().unwrap_or_default();
+            merged.administrative_state = Some(st.clone());
+            items.push(change_item_from_attrs(
+                ManagedFunctionKind::NRCellDU,
+                id,
+                &merged,
+            ));
         }
     }
     for (k, rec) in after_cu {
         if before_cu.get(k) != Some(rec) {
-            items.push(crate::southbound::SouthboundChangeItem {
-                kind: rec.kind,
-                id: rec.id.clone(),
-                target_path: format!("{}/{}[id='{}']", rec.kind.module_prefix(), rec.kind.xml_tag(), rec.id),
-                administrative_state: rec.attrs.administrative_state.clone(),
-                rrm_policy_id: rec.attrs.rrm_policy_id.clone(),
-            });
+            items.push(change_item_from_attrs(rec.kind, &rec.id, &rec.attrs));
         }
     }
     items
@@ -2875,8 +3053,9 @@ fn render_nmda_xml(
 
     let mut xml = format!("<managed-element xmlns=\"{DEMO_NS}\"{or_ns}>{du_inner}</managed-element>");
 
-    // Render O-CU records in author-namespaced mgunjan-nrcellcu container
-    for target_ns in [OCU_NRM_NS] {
+    // Render O-CU, 6G NTN, and 6G ISAC records in their author-namespaced containers
+    let default_6g_sb = crate::physics_6g::Physics6gSubscriber::new();
+    for target_ns in [OCU_NRM_NS, NTN_6G_NS, ISAC_6G_NS] {
         let mut ns_inner = String::new();
         for rec in cu_objects
             .values()
@@ -2899,11 +3078,19 @@ fn render_nmda_xml(
                     .and_then(|m| m.get(&crate::southbound::op_state_key(rec.kind, &rec.id)))
                     .cloned()
                     .unwrap_or_else(|| {
-                        crate::southbound::OperationalStateEntry::default_from_admin(
+                        if matches!(
                             rec.kind,
-                            &rec.id,
-                            admin_default,
-                        )
+                            ManagedFunctionKind::NTNFunction | ManagedFunctionKind::ISACFunction
+                        ) {
+                            let ch = change_item_from_attrs(rec.kind, &rec.id, &rec.attrs);
+                            default_6g_sb.build_6g_operational_entry(&ch)
+                        } else {
+                            crate::southbound::OperationalStateEntry::default_from_admin(
+                                rec.kind,
+                                &rec.id,
+                                admin_default,
+                            )
+                        }
                     });
                 attrs_xml.push_str(&op_entry.render_operational_attrs_xml(with_origin));
                 slice_xml = op_entry.render_slice_pm_xml(with_origin);
@@ -3329,24 +3516,28 @@ mod tests {
                     id: "cucp-1".into(),
                     administrative_state: Some("UNLOCKED".into()),
                     rrm_policy_id: Some("rrm-base-v1".into()),
+                    ..Default::default()
                 },
                 ObjectEdit {
                     kind: ManagedFunctionKind::GNBCUUPFunction,
                     id: "cuup-1".into(),
                     administrative_state: Some("UNLOCKED".into()),
                     rrm_policy_id: Some("rrm-up-v1".into()),
+                    ..Default::default()
                 },
                 ObjectEdit {
                     kind: ManagedFunctionKind::NRCellCU,
                     id: "cu-cell-1".into(),
                     administrative_state: Some("UNLOCKED".into()),
                     rrm_policy_id: Some("rrm-energy-v1".into()),
+                    ..Default::default()
                 },
                 ObjectEdit {
                     kind: ManagedFunctionKind::NRCellDU,
                     id: "cell-1".into(),
                     administrative_state: Some("UNLOCKED".into()),
                     rrm_policy_id: Some("rrm-du-v1".into()),
+                    ..Default::default()
                 },
             ],
             "smo",

@@ -23,6 +23,24 @@ pub struct SlicePmMetrics {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NtnOperationalTelemetry {
+    pub feeder_link_state: String,
+    pub elevation_deg: String,
+    pub slant_range_km: u32,
+    pub rtt_ms: u32,
+    pub doppler_shift_hz: String,
+    pub battery_soc_pct: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IsacOperationalTelemetry {
+    pub range_resolution_cm: u32,
+    pub velocity_resolution_cms: u32,
+    pub comm_dl_thp_mbps: String,
+    pub tracked_targets: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OperationalStateEntry {
     pub kind: ManagedFunctionKind,
     pub id: String,
@@ -32,6 +50,10 @@ pub struct OperationalStateEntry {
     pub origin: String,
     #[serde(default)]
     pub slices: Vec<SlicePmMetrics>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ntn: Option<NtnOperationalTelemetry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isac: Option<IsacOperationalTelemetry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
 }
@@ -85,6 +107,8 @@ impl OperationalStateEntry {
             },
             origin: "or:system".to_string(),
             slices,
+            ntn: None,
+            isac: None,
             last_error: None,
         }
     }
@@ -113,6 +137,38 @@ impl OperationalStateEntry {
                 "<cellState{orig}>{}</cellState>",
                 xml_escape(&self.cell_state)
             ));
+        }
+        if self.kind == ManagedFunctionKind::NTNFunction {
+            if let Some(ref ntn) = self.ntn {
+                xml.push_str(&format!(
+                    "<feederLinkState{orig}>{}</feederLinkState>\
+                     <elevationDeg{orig}>{}</elevationDeg>\
+                     <slantRangeKm{orig}>{}</slantRangeKm>\
+                     <rttMs{orig}>{}</rttMs>\
+                     <dopplerShiftHz{orig}>{}</dopplerShiftHz>\
+                     <batterySocPct{orig}>{}</batterySocPct>",
+                    xml_escape(&ntn.feeder_link_state),
+                    xml_escape(&ntn.elevation_deg),
+                    ntn.slant_range_km,
+                    ntn.rtt_ms,
+                    xml_escape(&ntn.doppler_shift_hz),
+                    ntn.battery_soc_pct,
+                ));
+            }
+        }
+        if self.kind == ManagedFunctionKind::ISACFunction {
+            if let Some(ref isac) = self.isac {
+                xml.push_str(&format!(
+                    "<rangeResolutionCm{orig}>{}</rangeResolutionCm>\
+                     <velocityResolutionCms{orig}>{}</velocityResolutionCms>\
+                     <commDlThpMbps{orig}>{}</commDlThpMbps>\
+                     <trackedTargets{orig}>{}</trackedTargets>",
+                    isac.range_resolution_cm,
+                    isac.velocity_resolution_cms,
+                    xml_escape(&isac.comm_dl_thp_mbps),
+                    isac.tracked_targets,
+                ));
+            }
         }
         xml
     }
@@ -161,6 +217,22 @@ pub struct SouthboundChangeItem {
     pub administrative_state: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rrm_policy_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orbit_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub altitude_km: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_elevation_deg: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beam_footprint_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensing_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bandwidth_mhz: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carrier_freq_ghz: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensing_prb_budget_pct: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -400,6 +472,8 @@ pub fn build_degraded_operational_entries(
                 cell_state: "INACTIVE".to_string(),
                 origin: "or:system".to_string(),
                 slices: Vec::new(),
+                ntn: None,
+                isac: None,
                 last_error: Some(err_msg.to_string()),
             },
         );

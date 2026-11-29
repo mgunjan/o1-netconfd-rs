@@ -18,7 +18,8 @@
 
 use crate::datastore::{DatastoreEngine, ManagedFunctionKind, ObjectEdit, WriteMeta, WriterOrigin};
 use crate::nacm::NacmConfig;
-use crate::southbound::{LocalRadioSimulator, SouthboundSubscriber, UnixSocketSouthboundBus};
+use crate::physics_6g::{OrbitalPassState, Physics6gSubscriber};
+use crate::southbound::{SouthboundSubscriber, UnixSocketSouthboundBus};
 use crate::ssh::{build_server_config_pub, NetconfSshServer};
 use crate::tls;
 use anyhow::Result;
@@ -237,6 +238,8 @@ impl O1Server {
 pub enum FleetNodeArchetype {
     RanOdu,
     RanOcu,
+    Ntn6gLeo,
+    Isac6gSector,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -251,7 +254,7 @@ pub struct FleetNodeDescriptor {
 pub struct RunningFleet {
     pub nodes: Vec<FleetNodeDescriptor>,
     engines: Vec<DatastoreEngine>,
-    radios: Vec<Arc<LocalRadioSimulator>>,
+    radios: Vec<Arc<Physics6gSubscriber>>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -260,7 +263,7 @@ impl RunningFleet {
         &self.engines
     }
 
-    pub fn radios(&self) -> &[Arc<LocalRadioSimulator>] {
+    pub fn radios(&self) -> &[Arc<Physics6gSubscriber>] {
         &self.radios
     }
 
@@ -278,7 +281,7 @@ impl Drop for RunningFleet {
 }
 
 /// Spawn `count` isolated O1 NETCONF-over-SSH servers in a single async Rust process
-/// across O-DU (`NRCellDU`) and O-CU (`NRCellCU`) node archetypes.
+/// across O-DU (`NRCellDU`), O-CU (`NRCellCU`), 6G LEO NTN (`NTNFunction`), and 6G ISAC (`ISACFunction`) archetypes.
 pub async fn spawn_o1_fleet(
     state_root: &Path,
     bind_host: &str,
@@ -298,18 +301,31 @@ pub async fn spawn_o1_fleet(
     let mut tasks = Vec::with_capacity(count);
 
     for idx in 0..count {
-        let archetype = if idx % 2 == 0 {
-            FleetNodeArchetype::RanOdu
-        } else {
-            FleetNodeArchetype::RanOcu
+        let archetype = match idx % 4 {
+            0 => FleetNodeArchetype::RanOdu,
+            1 => FleetNodeArchetype::RanOcu,
+            2 => FleetNodeArchetype::Ntn6gLeo,
+            _ => FleetNodeArchetype::Isac6gSector,
         };
         let node_id = match archetype {
             FleetNodeArchetype::RanOdu => format!("ran-odu-{idx:03}"),
             FleetNodeArchetype::RanOcu => format!("ran-ocu-{idx:03}"),
+            FleetNodeArchetype::Ntn6gLeo => format!("ntn-leo-{idx:03}"),
+            FleetNodeArchetype::Isac6gSector => format!("isac-6g-{idx:03}"),
         };
         let state_file = state_root.join(&node_id).join("state.json");
         let engine = DatastoreEngine::open(&state_file, true)?;
-        let radio = Arc::new(LocalRadioSimulator::new());
+        let radio = Arc::new(Physics6gSubscriber::new());
+        if archetype == FleetNodeArchetype::Ntn6gLeo {
+            radio.set_orbital_pass_state(
+                &format!("ntn-leo-{}", idx + 1),
+                OrbitalPassState {
+                    pass_angle_deg: -10.0 + ((idx % 5) as f64 * 4.0),
+                    in_eclipse: false,
+                    battery_soc_pct: 94,
+                },
+            );
+        }
         engine.set_southbound(radio.clone()).await;
         seed_archetype_baseline(&engine, idx, archetype).await?;
         engine.spawn_timeout_watcher();
@@ -361,11 +377,35 @@ async fn seed_archetype_baseline(
     base_edit.rrm_policy_id = Some("rrm-default".to_string());
 
     let mut edits = vec![base_edit];
-    if archetype == FleetNodeArchetype::RanOcu {
-        let mut cu = ObjectEdit::new(ManagedFunctionKind::NRCellCU, format!("cu-cell-{}", idx + 1));
-        cu.administrative_state = Some("UNLOCKED".to_string());
-        cu.rrm_policy_id = Some("rrm-cu-default".to_string());
-        edits.push(cu);
+    match archetype {
+        FleetNodeArchetype::RanOdu => {}
+        FleetNodeArchetype::RanOcu => {
+            let mut cu =
+                ObjectEdit::new(ManagedFunctionKind::NRCellCU, format!("cu-cell-{}", idx + 1));
+            cu.administrative_state = Some("UNLOCKED".to_string());
+            cu.rrm_policy_id = Some("rrm-cu-default".to_string());
+            edits.push(cu);
+        }
+        FleetNodeArchetype::Ntn6gLeo => {
+            let mut ntn =
+                ObjectEdit::new(ManagedFunctionKind::NTNFunction, format!("ntn-leo-{}", idx + 1));
+            ntn.administrative_state = Some("UNLOCKED".to_string());
+            ntn.orbit_type = Some("LEO".to_string());
+            ntn.altitude_km = Some(550);
+            ntn.min_elevation_deg = Some(10);
+            ntn.beam_footprint_mode = Some("EARTH_FIXED".to_string());
+            edits.push(ntn);
+        }
+        FleetNodeArchetype::Isac6gSector => {
+            let mut isac =
+                ObjectEdit::new(ManagedFunctionKind::ISACFunction, format!("isac-sec-{}", idx + 1));
+            isac.administrative_state = Some("UNLOCKED".to_string());
+            isac.sensing_mode = Some("MONOSTATIC".to_string());
+            isac.bandwidth_mhz = Some(400);
+            isac.carrier_freq_ghz = Some(28);
+            isac.sensing_prb_budget_pct = Some(25);
+            edits.push(isac);
+        }
     }
 
     engine

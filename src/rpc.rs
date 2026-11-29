@@ -59,6 +59,8 @@ pub fn build_server_hello(session_id: u64) -> String {
              <capability>urn:demo:o1:nrcelldu?module=demo-nrcelldu&amp;revision=2026-11-25</capability>\
              <capability>urn:mgunjan:o1-netconfd-rs:nrcelldu?module=mgunjan-nrcelldu&amp;revision=2026-11-28</capability>\
              <capability>urn:mgunjan:o1-netconfd-rs:nrcellcu?module=mgunjan-nrcellcu&amp;revision=2026-11-27</capability>\
+             <capability>urn:mgunjan:o1-netconfd-rs:6g-ntn?module=mgunjan-6g-ntn&amp;revision=2026-11-29</capability>\
+             <capability>urn:mgunjan:o1-netconfd-rs:6g-isac?module=mgunjan-6g-isac&amp;revision=2026-11-29</capability>\
              <capability>urn:mgunjan:o1-netconfd-rs:sync-example:1.0?module=mgunjan-sync-example&amp;revision=2026-11-27</capability>\
              <capability>urn:mgunjan:o1-netconfd-rs:provenance:1.0?module=mgunjan-provenance&amp;revision=2026-11-27</capability>\
            </capabilities>\
@@ -572,6 +574,8 @@ fn parse_managed_kind(name: &str) -> Option<ManagedFunctionKind> {
         "NRCellCU" => Some(ManagedFunctionKind::NRCellCU),
         "GNBCUCPFunction" => Some(ManagedFunctionKind::GNBCUCPFunction),
         "GNBCUUPFunction" => Some(ManagedFunctionKind::GNBCUUPFunction),
+        "NTNFunction" => Some(ManagedFunctionKind::NTNFunction),
+        "ISACFunction" => Some(ManagedFunctionKind::ISACFunction),
         _ => None,
     }
 }
@@ -741,6 +745,46 @@ fn parse_rpc(xml: &str) -> ParsedRpc {
                     Some("rrmPolicyId") | Some("aiRrmPolicyId") => {
                         if let Some(ref mut ed) = current_edit {
                             ed.edit.rrm_policy_id = Some(val);
+                        }
+                    }
+                    Some("orbitType") => {
+                        if let Some(ref mut ed) = current_edit {
+                            ed.edit.orbit_type = Some(val);
+                        }
+                    }
+                    Some("altitudeKm") => {
+                        if let Some(ref mut ed) = current_edit {
+                            ed.edit.altitude_km = val.parse::<u32>().ok();
+                        }
+                    }
+                    Some("minElevationDeg") => {
+                        if let Some(ref mut ed) = current_edit {
+                            ed.edit.min_elevation_deg = val.parse::<u32>().ok();
+                        }
+                    }
+                    Some("beamFootprintMode") => {
+                        if let Some(ref mut ed) = current_edit {
+                            ed.edit.beam_footprint_mode = Some(val);
+                        }
+                    }
+                    Some("sensingMode") => {
+                        if let Some(ref mut ed) = current_edit {
+                            ed.edit.sensing_mode = Some(val);
+                        }
+                    }
+                    Some("bandwidthMhz") => {
+                        if let Some(ref mut ed) = current_edit {
+                            ed.edit.bandwidth_mhz = val.parse::<u32>().ok();
+                        }
+                    }
+                    Some("carrierFreqGhz") => {
+                        if let Some(ref mut ed) = current_edit {
+                            ed.edit.carrier_freq_ghz = val.parse::<u32>().ok();
+                        }
+                    }
+                    Some("sensingPrbBudgetPct") => {
+                        if let Some(ref mut ed) = current_edit {
+                            ed.edit.sensing_prb_budget_pct = val.parse::<u32>().ok();
                         }
                     }
                     Some("datastore") => out.datastore = Some(val),
