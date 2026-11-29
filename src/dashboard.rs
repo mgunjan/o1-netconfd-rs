@@ -299,8 +299,7 @@ impl DashboardState {
                 .await;
             pre.disconnect().await;
 
-            let t0 = (Utc::now() - chrono::Duration::milliseconds(5))
-                .to_rfc3339_opts(SecondsFormat::Millis, true);
+            let t0 = mark_replay_boundary().await;
 
             // 2. Open SMO's attempted write session over SSH2 wire
             let Ok(mut smo_writer) =
@@ -408,8 +407,7 @@ impl DashboardState {
                 r.set_fail_apply_for(&cell_id, true);
             }
 
-            let t0 = (Utc::now() - chrono::Duration::milliseconds(5))
-                .to_rfc3339_opts(SecondsFormat::Millis, true);
+            let t0 = mark_replay_boundary().await;
             let Ok(mut writer) =
                 SshNetconfClient::connect(desc.ssh_addr, &self.smo_creds.0, &self.smo_creds.1).await
             else {
@@ -484,8 +482,7 @@ impl DashboardState {
                 .await;
             pre.disconnect().await;
 
-            let t0 = (Utc::now() - chrono::Duration::milliseconds(5))
-                .to_rfc3339_opts(SecondsFormat::Millis, true);
+            let t0 = mark_replay_boundary().await;
             let Ok(mut writer) =
                 SshNetconfClient::connect(desc.ssh_addr, &self.smo_creds.0, &self.smo_creds.1).await
             else {
@@ -746,34 +743,27 @@ async fn evaluate_node_over_ssh(
     let replayed = verifier.read_replay_notifications(start_time).await?;
     verifier.disconnect().await;
 
-    let mut saw_mine = false;
-    let mut saw_server_rollback = false;
-    let mut saw_other_session = false;
     let cell_needle = format!("NRCellDU[id='{cell_id}']");
+    let mut last_author_sid: Option<u64> = None; // Some(0) = <server/> rollback, Some(n>0) = session n
 
     for nxml in &replayed {
         if !nxml.contains("<netconf-config-change") || !nxml.contains(&cell_needle) {
             continue;
         }
         if nxml.contains("<server/>") {
-            saw_server_rollback = true;
+            last_author_sid = Some(0);
         } else if let Some(sid_str) = extract_tag_val(nxml, "session-id") {
-            if sid_str.trim().parse::<u64>().ok() == Some(attempted_sid) {
-                saw_mine = true;
-            } else {
-                saw_other_session = true;
+            if let Ok(sid) = sid_str.trim().parse::<u64>() {
+                last_author_sid = Some(sid);
             }
         }
     }
 
-    let m4b_attribution = if saw_server_rollback && admin_state != "UNLOCKED" {
-        "ROLLED_BACK".to_string()
-    } else if saw_mine && !saw_other_session && admin_state == "UNLOCKED" {
-        "MINE".to_string()
-    } else if admin_state == "UNLOCKED" {
-        "NOT_MINE".to_string()
-    } else {
-        "ABSENT".to_string()
+    let m4b_attribution = match (last_author_sid, admin_state.as_str()) {
+        (Some(0), st) if st != "UNLOCKED" => "ROLLED_BACK".to_string(),
+        (Some(sid), "UNLOCKED") if sid == attempted_sid => "MINE".to_string(),
+        (_, "UNLOCKED") => "NOT_MINE".to_string(),
+        _ => "ABSENT".to_string(),
     };
 
     let s1_error = (s1_decision == "CREDIT" && expected_attr != "MINE")
@@ -791,6 +781,13 @@ async fn evaluate_node_over_ssh(
         q3_operational_state: q3_op_state,
         m4b_matches_truth,
     })
+}
+
+async fn mark_replay_boundary() -> String {
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    let t0 = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    t0
 }
 
 fn primary_cell_id(idx: usize) -> String {
