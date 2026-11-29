@@ -1,21 +1,21 @@
 //! `o1-netconfd-rs`: Memory-safe, crash-consistent Rust NETCONF server for O-RAN O1 / M-Plane.
 
-pub mod datastore;
-pub mod fault_proxy;
-pub mod framing;
-pub mod rpc;
-pub mod ssh;
-pub mod ves;
-
 use anyhow::Result;
 use clap::Parser;
-use datastore::{DatastoreEngine, PersistedStore};
+use o1_netconfd_rs::datastore::{self, DatastoreEngine, PersistedStore};
+use o1_netconfd_rs::nacm::NacmConfig;
+use o1_netconfd_rs::southbound::UnixSocketSouthboundBus;
+use o1_netconfd_rs::{ssh, tls};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Parser, Debug)]
-#[command(name = "o1-netconfd-rs", about = "Pure-Rust crash-safe NETCONF server with RFC 6470/5277 provenance")]
+#[command(
+    name = "o1-netconfd-rs",
+    about = "Memory-safe Rust O-RAN O1 / M-Plane NETCONF server with RFC 6470/5277/7952 provenance, YANG 1.1, YANG-Push, mTLS/Call-Home/NACM, and NMDA southbound bus"
+)]
 struct Cli {
     /// Listen address for NETCONF over SSH (RFC 6242)
     #[arg(long, default_value = "127.0.0.1:8831")]
@@ -25,7 +25,7 @@ struct Cli {
     #[arg(long, default_value = "/tmp/o1-netconfd-rs/state.json")]
     state_file: PathBuf,
 
-    /// Authorized user credentials in `user:password` format (repeatable)
+    /// Authorized SSH user credentials in `user:password` format (repeatable)
     #[arg(long = "user", default_values_t = vec!["smo:smopass".to_string(), "ops2:ops2pass".to_string()])]
     users: Vec<String>,
 
@@ -44,6 +44,38 @@ struct Cli {
     /// Optional 3GPP TS 28.532 notifyMOIChanges VES 7.x HTTP endpoint URL (e.g. http://127.0.0.1:30417/eventListener/v7)
     #[arg(long)]
     ves_endpoint: Option<String>,
+
+    /// Optional directory containing additional YANG 1.1 (`.yang`) modules (#4)
+    #[arg(long)]
+    yang_dir: Option<PathBuf>,
+
+    /// Optional RFC 8341 NACM ruleset JSON file mapping SSH / SPIFFE identities to path rules (#6)
+    #[arg(long)]
+    nacm_file: Option<PathBuf>,
+
+    /// Optional Mutual TLS 1.3 listen address for RFC 7589 NETCONF over TLS (e.g. 127.0.0.1:6513) (#6)
+    #[arg(long)]
+    tls_listen: Option<String>,
+
+    /// Optional outbound RFC 8071 NETCONF Call Home controller address (e.g. 127.0.0.1:4335) (#6)
+    #[arg(long)]
+    call_home: Option<String>,
+
+    /// Server X.509 PEM certificate for RFC 7589 mTLS / RFC 8071 Call Home
+    #[arg(long)]
+    tls_cert: Option<PathBuf>,
+
+    /// Server PKCS#8 PEM private key for RFC 7589 mTLS / RFC 8071 Call Home
+    #[arg(long)]
+    tls_key: Option<PathBuf>,
+
+    /// Trusted Client CA PEM bundle for verifying X.509 / SPIFFE SVID client certs
+    #[arg(long)]
+    tls_client_ca: Option<PathBuf>,
+
+    /// Optional Unix-domain socket path for two-phase (`validate -> apply -> abort`) southbound radio/simulator bus (`OCUDU` / `nextgsim`, #7)
+    #[arg(long)]
+    southbound_sock: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -85,10 +117,66 @@ async fn main() -> Result<()> {
     }
 
     let engine = DatastoreEngine::open(&cli.state_file, cli.strict_persist_owner)?;
+    if let Some(ref ydir) = cli.yang_dir {
+        let count = engine.load_yang_dir(ydir)?;
+        tracing::info!(dir = %ydir.display(), count, "Loaded additional YANG 1.1 modules");
+    }
+    if let Some(ref nfile) = cli.nacm_file {
+        let cfg: NacmConfig = serde_json::from_str(&fs::read_to_string(nfile)?)?;
+        engine.set_nacm_config(cfg);
+        tracing::info!(file = %nfile.display(), "Loaded RFC 8341 NACM ruleset");
+    }
+    if let Some(ref sb_sock) = cli.southbound_sock {
+        engine
+            .set_southbound(Arc::new(UnixSocketSouthboundBus::new(sb_sock)))
+            .await;
+        tracing::info!(sock = %sb_sock.display(), "Connected Unix-socket two-phase southbound radio bus");
+    }
+
     engine.spawn_timeout_watcher();
     if let Some(ref ves_url) = cli.ves_endpoint {
         engine.spawn_ves_emitter(ves_url)?;
         tracing::info!(endpoint = %ves_url, "VES notifyMOIChanges emitter enabled");
+    }
+
+    if cli.tls_listen.is_some() || cli.call_home.is_some() {
+        let cert_p = cli
+            .tls_cert
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("--tls-cert is required for --tls-listen / --call-home"))?;
+        let key_p = cli
+            .tls_key
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("--tls-key is required for --tls-listen / --call-home"))?;
+        let ca_p = cli
+            .tls_client_ca
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("--tls-client-ca is required for --tls-listen / --call-home"))?;
+        let acceptor = tls::build_mtls_acceptor_from_files(cert_p, key_p, ca_p)?;
+
+        if let Some(ref tls_addr) = cli.tls_listen {
+            let addr = tls_addr.clone();
+            let acc = acceptor.clone();
+            let eng = engine.clone();
+            tracing::info!(tls_listen = %addr, "Starting RFC 7589 NETCONF over mTLS 1.3 listener");
+            tokio::spawn(async move {
+                if let Err(err) = tls::run_tls_server(&addr, acc, eng).await {
+                    tracing::error!(error = %err, "mTLS listener exited");
+                }
+            });
+        }
+
+        if let Some(ref ch_addr) = cli.call_home {
+            let addr = ch_addr.clone();
+            let acc = acceptor;
+            let eng = engine.clone();
+            tracing::info!(call_home = %addr, "Initiating RFC 8071 outbound NETCONF Call Home over mTLS 1.3");
+            tokio::spawn(async move {
+                if let Err(err) = tls::run_call_home_once(&addr, acc, eng).await {
+                    tracing::error!(error = %err, "Call Home session exited");
+                }
+            });
+        }
     }
 
     tracing::info!(listen = %cli.listen, state = %cli.state_file.display(), "Starting o1-netconfd-rs");

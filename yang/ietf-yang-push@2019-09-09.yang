@@ -1,0 +1,9 @@
+module ietf-yang-push {
+  yang-version 1.1;
+  namespace "urn:ietf:params:xml:ns:yang:ietf-yang-push";
+  prefix yp;
+
+  revision 2019-09-09 {
+    description "RFC 8641 Subscription to YANG Notifications for Datastore Updates.";
+  }
+}

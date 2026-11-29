@@ -7,13 +7,15 @@ on:
 
 jobs:
   test:
-    name: cargo test --locked
+    name: cargo test (default + yang-rs)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Run unit, persistence-boundary, fault-proxy, and SSH wire tests
+      - name: Run unit, persistence, SSH, mTLS, Call-Home, YANG-Push, NACM & NMDA tests
         run: cargo test --locked -- --nocapture
+      - name: Run strict YANG 1.1 feature-gated suite (--features yang-rs)
+        run: cargo test --features yang-rs --locked -- --nocapture
       - name: Build release binary cleanly
         run: cargo build --release --locked

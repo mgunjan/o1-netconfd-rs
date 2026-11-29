@@ -2,10 +2,11 @@
 
 use crate::datastore::DatastoreEngine;
 use crate::framing::{encode_frame, try_decode_frame, FramingMode};
+use crate::nacm::ClientIdentity;
 use crate::rpc::{
-    build_replay_complete_xml, build_server_hello, client_hello_supports_base11,
-    handle_rpc_with_subscription_state,
+    build_replay_complete_xml, build_server_hello, client_hello_supports_base11, handle_rpc_full,
 };
+use crate::yang_push::{FrameSender, SessionYangPushRegistry};
 use anyhow::Result;
 use russh::keys::{Algorithm, PrivateKey};
 use russh::server::{Auth, Handler, Msg, Server as _, Session};
@@ -37,6 +38,7 @@ impl russh::server::Server for NetconfSshServer {
             rx_buf: Vec::new(),
             netconf_channel: None,
             subscription_abort: None,
+            yang_push_subs: SessionYangPushRegistry::new(),
         }
     }
 }
@@ -52,6 +54,7 @@ pub struct NetconfConnection {
     rx_buf: Vec<u8>,
     netconf_channel: Option<ChannelId>,
     subscription_abort: Option<AbortHandle>,
+    yang_push_subs: SessionYangPushRegistry,
 }
 
 #[async_trait::async_trait]
@@ -131,18 +134,35 @@ impl Handler for NetconfConnection {
                 break;
             };
             let user = self.authenticated_user.as_deref().unwrap_or("unknown");
-            let outcome = handle_rpc_with_subscription_state(
+            let identity = ClientIdentity::ssh(user, self.peer_ip.clone());
+            let yp_handle = session.handle();
+            let yp_mode = self.framing;
+            let frame_sender: FrameSender = Arc::new(move |xml: String| {
+                let h = yp_handle.clone();
+                Box::pin(async move {
+                    let bytes = encode_frame(&xml, yp_mode);
+                    h.data(channel_id, CryptoVec::from_slice(&bytes))
+                        .await
+                        .map_err(|_| ())
+                })
+            });
+
+            let outcome = handle_rpc_full(
                 &msg,
                 &self.engine,
-                user,
+                &identity,
                 sid,
-                self.peer_ip.clone(),
                 self.subscription_abort.is_some(),
+                Some((&mut self.yang_push_subs, frame_sender)),
             )
             .await;
 
             let reply_bytes = encode_frame(&outcome.reply_xml, self.framing);
             session.data(channel_id, CryptoVec::from_slice(&reply_bytes))?;
+            for imm in &outcome.immediate_notifications {
+                let imm_bytes = encode_frame(imm, self.framing);
+                session.data(channel_id, CryptoVec::from_slice(&imm_bytes))?;
+            }
 
             if let Some(sub) = outcome.subscription {
                 for ev in sub.replayed {
@@ -158,6 +178,7 @@ impl Handler for NetconfConnection {
                 let handle = session.handle();
                 let mode = self.framing;
                 let engine = self.engine.clone();
+                let ident_live = identity.clone();
                 let mut live_rx = sub.live_rx;
                 let mut last_sent_seq = sub.watermark_seq;
                 let jh = tokio::spawn(async move {
@@ -165,6 +186,10 @@ impl Handler for NetconfConnection {
                         match live_rx.recv().await {
                             Ok(ev) => {
                                 if ev.seq <= last_sent_seq {
+                                    continue;
+                                }
+                                if !engine.notification_permitted_for(&ident_live, &ev) {
+                                    last_sent_seq = ev.seq;
                                     continue;
                                 }
                                 let bytes = encode_frame(&ev.to_notification_xml(), mode);
@@ -182,6 +207,10 @@ impl Handler for NetconfConnection {
                                 let missed = engine.notifications_after_seq(last_sent_seq).await;
                                 for ev in missed {
                                     if ev.seq <= last_sent_seq {
+                                        continue;
+                                    }
+                                    if !engine.notification_permitted_for(&ident_live, &ev) {
+                                        last_sent_seq = ev.seq;
                                         continue;
                                     }
                                     let bytes = encode_frame(&ev.to_notification_xml(), mode);
@@ -202,6 +231,7 @@ impl Handler for NetconfConnection {
                 if let Some(abort) = self.subscription_abort.take() {
                     abort.abort();
                 }
+                self.yang_push_subs.abort_all();
                 if let Some(sid) = self.session_id.take() {
                     let _ = self.engine.on_session_closed(sid).await;
                 }
@@ -221,6 +251,7 @@ impl Handler for NetconfConnection {
         if let Some(abort) = self.subscription_abort.take() {
             abort.abort();
         }
+        self.yang_push_subs.abort_all();
         if let Some(sid) = self.session_id.take() {
             let _ = self.engine.on_session_closed(sid).await;
         }
@@ -241,6 +272,7 @@ impl Drop for NetconfConnection {
         if let Some(abort) = self.subscription_abort.take() {
             abort.abort();
         }
+        self.yang_push_subs.abort_all();
         if let Some(sid) = self.session_id.take() {
             let eng = self.engine.clone();
             if let Ok(rt) = tokio::runtime::Handle::try_current() {

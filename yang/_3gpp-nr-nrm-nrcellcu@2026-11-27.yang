@@ -1,0 +1,139 @@
+module _3gpp-nr-nrm-nrcellcu {
+  yang-version 1.1;
+  namespace "urn:3gpp:sa5:_3gpp-nr-nrm-nrcellcu";
+  prefix nrcellcu3gpp;
+
+  revision 2026-11-27 {
+    description "3GPP TS 28.541 O-CU NRM (GNBCUCPFunction, GNBCUUPFunction, NRCellCU) + GPU AI-RAN & NMDA operational state.";
+  }
+
+  container ManagedElement {
+    list GNBCUCPFunction {
+      key "id";
+      leaf id {
+        type string;
+      }
+      container attributes {
+        leaf administrativeState {
+          type enumeration {
+            enum LOCKED;
+            enum UNLOCKED;
+            enum SHUTTINGDOWN;
+          }
+        }
+        leaf gpuAcceleratorProfile {
+          type enumeration {
+            enum NONE;
+            enum AERIAL_CUDA;
+            enum DOCA_DPU;
+          }
+        }
+        leaf aiRrmPolicyId {
+          type string;
+        }
+        leaf operationalState {
+          config false;
+          type enumeration {
+            enum ENABLED;
+            enum DISABLED;
+          }
+        }
+      }
+    }
+    list GNBCUUPFunction {
+      key "id";
+      leaf id {
+        type string;
+      }
+      container attributes {
+        leaf administrativeState {
+          type enumeration {
+            enum LOCKED;
+            enum UNLOCKED;
+            enum SHUTTINGDOWN;
+          }
+        }
+        leaf gpuAcceleratorProfile {
+          type enumeration {
+            enum NONE;
+            enum AERIAL_CUDA;
+            enum DOCA_DPU;
+          }
+        }
+        leaf aiRrmPolicyId {
+          type string;
+        }
+        leaf operationalState {
+          config false;
+          type enumeration {
+            enum ENABLED;
+            enum DISABLED;
+          }
+        }
+      }
+    }
+    list NRCellCU {
+      key "id";
+      leaf id {
+        type string;
+      }
+      container attributes {
+        leaf administrativeState {
+          type enumeration {
+            enum LOCKED;
+            enum UNLOCKED;
+            enum SHUTTINGDOWN;
+          }
+        }
+        leaf gpuAcceleratorProfile {
+          type enumeration {
+            enum NONE;
+            enum AERIAL_CUDA;
+            enum DOCA_DPU;
+          }
+        }
+        leaf aiRrmPolicyId {
+          type string;
+        }
+        leaf operationalState {
+          config false;
+          type enumeration {
+            enum ENABLED;
+            enum DISABLED;
+          }
+        }
+        leaf availabilityStatus {
+          config false;
+          type enumeration {
+            enum IN_SERVICE;
+            enum OFF_LINE;
+            enum DEGRADED;
+            enum FAILED;
+          }
+        }
+      }
+      list slicePm {
+        config false;
+        key "sNssai";
+        leaf sNssai {
+          type string;
+        }
+        leaf dlThpMbps {
+          type string;
+        }
+        leaf ulThpMbps {
+          type string;
+        }
+        leaf ranLatencyMs {
+          type string;
+        }
+        leaf prbUsedPct {
+          type uint32;
+        }
+        leaf activeUes {
+          type uint32;
+        }
+      }
+    }
+  }
+}

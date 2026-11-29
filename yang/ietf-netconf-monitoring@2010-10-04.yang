@@ -1,0 +1,23 @@
+module ietf-netconf-monitoring {
+  yang-version 1.1;
+  namespace "urn:ietf:params:xml:ns:yang:ietf-netconf-monitoring";
+  prefix ncm;
+
+  revision 2010-10-04 {
+    description "RFC 6022 NETCONF Monitoring Module (<get-schema> and <netconf-state>).";
+  }
+
+  container netconf-state {
+    config false;
+    container schemas {
+      list schema {
+        key "identifier version format";
+        leaf identifier { type string; }
+        leaf version { type string; }
+        leaf format { type string; }
+        leaf namespace { type string; }
+        leaf location { type string; }
+      }
+    }
+  }
+}

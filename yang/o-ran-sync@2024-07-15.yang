@@ -1,0 +1,33 @@
+module o-ran-sync {
+  yang-version 1.1;
+  namespace "urn:o-ran:sync:1.0";
+  prefix o-ran-sync;
+
+  revision 2024-07-15 {
+    description "O-RAN WG4 M-Plane timing & synchronization profile (PTP / SyncE).";
+  }
+
+  container sync {
+    container sync-status {
+      config false;
+      leaf sync-state {
+        type enumeration {
+          enum LOCKED;
+          enum HOLDOVER;
+          enum FREERUN;
+        }
+      }
+    }
+    container ptp-config {
+      leaf domain-number {
+        type uint32;
+      }
+      leaf ptp-profile {
+        type enumeration {
+          enum G_8275_1;
+          enum G_8275_2;
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,9 @@
+module ietf-netconf-nmda {
+  yang-version 1.1;
+  namespace "urn:ietf:params:xml:ns:yang:ietf-netconf-nmda";
+  prefix ncds;
+
+  revision 2019-01-07 {
+    description "RFC 8526 NETCONF Extensions to Support NMDA (<get-data>, ds:operational).";
+  }
+}

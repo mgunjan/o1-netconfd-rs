@@ -1,0 +1,16 @@
+module ietf-yang-library {
+  yang-version 1.1;
+  namespace "urn:ietf:params:xml:ns:yang:ietf-yang-library";
+  prefix yanglib;
+
+  revision 2019-01-04 {
+    description "RFC 8525 YANG Library.";
+  }
+
+  container yang-library {
+    config false;
+    leaf content-id {
+      type string;
+    }
+  }
+}

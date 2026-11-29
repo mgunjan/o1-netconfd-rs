@@ -424,6 +424,7 @@ struct InnerState {
     snapshot: DatastoreSnapshot,
     candidate_lock: Option<u64>,
     running_lock: Option<u64>,
+    operational_overrides: BTreeMap<String, crate::southbound::OperationalStateEntry>,
 }
 
 #[derive(Clone)]
@@ -435,6 +436,9 @@ pub struct DatastoreEngine {
     notif_tx: broadcast::Sender<NotificationRecord>,
     startup_events: Arc<Vec<NotificationRecord>>,
     fail_next_persist: Arc<AtomicU8>,
+    yang: Arc<std::sync::RwLock<crate::yang::YangRegistry>>,
+    nacm: Arc<crate::nacm::NacmEngine>,
+    southbound: Arc<tokio::sync::RwLock<Arc<dyn crate::southbound::SouthboundSubscriber>>>,
 }
 
 impl DatastoreEngine {
@@ -617,14 +621,214 @@ impl DatastoreEngine {
                 snapshot,
                 candidate_lock: None,
                 running_lock: None,
+                operational_overrides: BTreeMap::new(),
             })),
             wal_db: Arc::new(std::sync::Mutex::new(wal_db)),
             notif_tx,
             startup_events,
             fail_next_persist: Arc::new(AtomicU8::new(FailPersistMode::None as u8)),
+            yang: Arc::new(std::sync::RwLock::new(
+                crate::yang::YangRegistry::default_embedded(),
+            )),
+            nacm: Arc::new(crate::nacm::NacmEngine::permissive()),
+            southbound: Arc::new(tokio::sync::RwLock::new(Arc::new(
+                crate::southbound::LocalRadioSimulator::new(),
+            ))),
         };
 
         Ok(engine)
+    }
+
+    pub fn nacm(&self) -> &crate::nacm::NacmEngine {
+        &self.nacm
+    }
+
+    pub fn set_nacm_config(&self, cfg: crate::nacm::NacmConfig) {
+        self.nacm.update_config(cfg);
+    }
+
+    pub fn load_yang_dir(&self, dir: &Path) -> Result<usize> {
+        let mut guard = self
+            .yang
+            .write()
+            .map_err(|_| anyhow::anyhow!("YANG registry lock poisoned"))?;
+        guard.load_dir(dir)
+    }
+
+    pub fn yang_content_id(&self) -> String {
+        self.yang
+            .read()
+            .map(|r| r.content_id().to_string())
+            .unwrap_or_else(|_| "o1-ylib-default".to_string())
+    }
+
+    pub fn render_yang_library_xml(&self) -> String {
+        self.yang
+            .read()
+            .map(|r| r.render_yang_library_xml())
+            .unwrap_or_default()
+    }
+
+    pub fn render_netconf_monitoring_xml(&self) -> String {
+        self.yang
+            .read()
+            .map(|r| r.render_netconf_monitoring_xml())
+            .unwrap_or_default()
+    }
+
+    pub fn get_schema(
+        &self,
+        identifier: &str,
+        version: Option<&str>,
+        format: Option<&str>,
+    ) -> Result<String, NetconfError> {
+        let reg = self
+            .yang
+            .read()
+            .map_err(|_| NetconfError::operation_failed("YANG registry lock poisoned"))?;
+        reg.get_schema(identifier, version, format)
+    }
+
+    pub fn validate_xml_payload(
+        &self,
+        xml: &str,
+        allow_state_nodes: bool,
+    ) -> Result<(), NetconfError> {
+        let reg = self
+            .yang
+            .read()
+            .map_err(|_| NetconfError::operation_failed("YANG registry lock poisoned"))?;
+        reg.validate_xml_payload(xml, allow_state_nodes)
+    }
+
+    pub async fn validate_datastore(&self, source: &str) -> Result<(), NetconfError> {
+        let xml = self.get_config_xml_with_provenance(source, false).await?;
+        self.validate_xml_payload(&xml, false)
+    }
+
+    pub async fn set_southbound(&self, sub: Arc<dyn crate::southbound::SouthboundSubscriber>) {
+        let mut guard = self.southbound.write().await;
+        *guard = sub;
+    }
+
+    pub async fn upsert_operational_state(&self, entry: crate::southbound::OperationalStateEntry) {
+        let mut guard = self.inner.lock().await;
+        guard
+            .operational_overrides
+            .insert(crate::southbound::op_state_key(entry.kind, &entry.id), entry);
+    }
+
+    pub fn subscribe_notifications(&self) -> broadcast::Receiver<NotificationRecord> {
+        self.notif_tx.subscribe()
+    }
+
+    pub async fn latest_notification_seq(&self) -> u64 {
+        let guard = self.inner.lock().await;
+        guard
+            .snapshot
+            .persisted
+            .notifications
+            .last()
+            .map(|r| r.seq)
+            .unwrap_or(0)
+    }
+
+    pub fn notification_permitted_for(
+        &self,
+        identity: &crate::nacm::ClientIdentity,
+        rec: &NotificationRecord,
+    ) -> bool {
+        match &rec.payload {
+            NotificationPayload::ConfigChange { targets, .. } => {
+                let ok = targets.iter().any(|t| self.nacm.check_read_path(identity, t));
+                if !ok {
+                    self.nacm.record_denied_notification();
+                }
+                ok
+            }
+            NotificationPayload::ConfirmedCommit { .. } => {
+                let ok = self.nacm.check_read_path(identity, "/");
+                if !ok {
+                    self.nacm.record_denied_notification();
+                }
+                ok
+            }
+        }
+    }
+
+    /// Render RFC 8342 / RFC 8526 NMDA `<get-data>` XML across `running`, `candidate`, `intended`, or `operational`.
+    pub async fn get_nmda_data_xml(
+        &self,
+        datastore: &str,
+        config_filter: Option<bool>,
+        with_origin: bool,
+        with_provenance: bool,
+    ) -> Result<String, NetconfError> {
+        let ds_norm = datastore.rsplit(':').next().unwrap_or(datastore).trim();
+        let guard = self.inner.lock().await;
+        let snap = &guard.snapshot;
+        match ds_norm {
+            "running" | "intended" => {
+                if config_filter == Some(false) {
+                    return Ok(String::new());
+                }
+                Ok(render_nmda_xml(
+                    &snap.persisted.running_cells,
+                    &snap.persisted.running_du_ext,
+                    &snap.persisted.running_cu_objects,
+                    if with_provenance {
+                        Some(&snap.persisted.running_provenance)
+                    } else {
+                        None
+                    },
+                    None,
+                    config_filter,
+                    with_origin,
+                ))
+            }
+            "candidate" => {
+                if config_filter == Some(false) {
+                    return Ok(String::new());
+                }
+                Ok(render_nmda_xml(
+                    &snap.candidate_cells,
+                    &snap.candidate_du_ext,
+                    &snap.candidate_cu_objects,
+                    if with_provenance {
+                        Some(&snap.candidate_provenance)
+                    } else {
+                        None
+                    },
+                    None,
+                    config_filter,
+                    with_origin,
+                ))
+            }
+            "operational" => {
+                let mut xml = render_nmda_xml(
+                    &snap.persisted.running_cells,
+                    &snap.persisted.running_du_ext,
+                    &snap.persisted.running_cu_objects,
+                    if with_provenance {
+                        Some(&snap.persisted.running_provenance)
+                    } else {
+                        None
+                    },
+                    Some(&guard.operational_overrides),
+                    config_filter,
+                    with_origin,
+                );
+                if config_filter != Some(true) {
+                    xml.push_str(&self.render_yang_library_xml());
+                    xml.push_str(&self.render_netconf_monitoring_xml());
+                    xml.push_str(&self.nacm.render_nacm_xml(true));
+                }
+                Ok(xml)
+            }
+            other => Err(NetconfError::invalid_value(format!(
+                "Unsupported NMDA datastore: {other}"
+            ))),
+        }
     }
 
     /// Arm a one-shot persistence failure injection on the next durable write (for tests).
@@ -987,12 +1191,28 @@ impl DatastoreEngine {
         source_host: Option<String>,
         meta: WriteMeta,
     ) -> Result<(), NetconfError> {
+        let ident = crate::nacm::ClientIdentity::ssh(username, source_host.clone());
+        self.edit_objects_with_identity(target, edits, &ident, session_id, meta)
+            .await
+    }
+
+    pub async fn edit_objects_with_identity(
+        &self,
+        target: &str,
+        edits: &[ObjectEdit],
+        identity: &crate::nacm::ClientIdentity,
+        session_id: u64,
+        meta: WriteMeta,
+    ) -> Result<(), NetconfError> {
         if edits.is_empty() {
             return Err(NetconfError::invalid_value("Missing managed object edits in edit-config"));
         }
         for edit in edits {
             validate_object_edit(edit)?;
+            check_edit_nacm(&self.nacm, identity, edit)?;
         }
+        let username = identity.username.as_str();
+        let source_host = identity.source_host.clone();
 
         let mut guard = self.inner.lock().await;
         let now = Utc::now();
@@ -1024,6 +1244,23 @@ impl DatastoreEngine {
                 let prev_len = guard.snapshot.persisted.notifications.len();
                 let mut staged = guard.snapshot.clone();
                 let changed_targets = apply_edits_to_running(&mut staged, edits, &prov);
+
+                // Phase 1 Southbound (`validate`) BEFORE durable `redb` commit!
+                let sb = self.southbound.read().await.clone();
+                let sb_req = build_southbound_request(
+                    edits,
+                    staged.persisted.commit_seq + 1,
+                    username,
+                    session_id,
+                    &meta,
+                );
+                if !changed_targets.is_empty() {
+                    if let Err(reason) = sb.validate(&sb_req).await {
+                        sb.abort(&sb_req.tx_id, &reason).await;
+                        return Err(NetconfError::operation_failed(reason));
+                    }
+                }
+
                 if !changed_targets.is_empty() {
                     let changed_by = if session_id == 0 {
                         ChangedBy::Server
@@ -1040,15 +1277,40 @@ impl DatastoreEngine {
                         NotificationPayload::ConfigChange {
                             changed_by,
                             datastore: "running".to_string(),
-                            targets: changed_targets,
+                            targets: changed_targets.clone(),
                             writer_origin: meta.writer_origin,
                             tx_id: meta.tx_id,
                             traceparent: meta.traceparent,
                         },
                     );
                 }
-                self.commit_staged(&mut guard, staged, prev_len)
-                    .map_err(|e| NetconfError::operation_failed(e.to_string()))?;
+                if let Err(e) = self.commit_staged(&mut guard, staged, prev_len) {
+                    if !changed_targets.is_empty() {
+                        sb.abort(&sb_req.tx_id, &e.to_string()).await;
+                    }
+                    return Err(NetconfError::operation_failed(e.to_string()));
+                }
+
+                // Phase 2 Southbound (`apply`) AFTER durable `redb` commit -> updates `<operational>`
+                if !changed_targets.is_empty() {
+                    match sb.apply(&sb_req).await {
+                        Ok(entries) => {
+                            for entry in entries {
+                                guard.operational_overrides.insert(
+                                    crate::southbound::op_state_key(entry.kind, &entry.id),
+                                    entry,
+                                );
+                            }
+                        }
+                        Err(err_msg) => {
+                            let degraded = crate::southbound::build_degraded_operational_entries(
+                                &sb_req.changes,
+                                &err_msg,
+                            );
+                            guard.operational_overrides.extend(degraded);
+                        }
+                    }
+                }
                 Ok(())
             }
             other => Err(NetconfError::invalid_value(format!("Unsupported target: {other}"))),
@@ -1207,6 +1469,16 @@ impl DatastoreEngine {
             return Ok(());
         }
 
+        let sb = self.southbound.read().await.clone();
+        let sb_changes = diff_southbound_changes(
+            &guard.snapshot.persisted.running_cells,
+            &guard.snapshot.persisted.running_du_ext,
+            &guard.snapshot.persisted.running_cu_objects,
+            &guard.snapshot.candidate_cells,
+            &guard.snapshot.candidate_du_ext,
+            &guard.snapshot.candidate_cu_objects,
+        );
+
         // Case 2: Starting a new confirmed commit (<commit><confirmed/>...</commit>)
         if confirmed {
             let prev_len = guard.snapshot.persisted.notifications.len();
@@ -1234,6 +1506,19 @@ impl DatastoreEngine {
                 };
             let (changed_targets, resolved_meta) =
                 promote_candidate_to_running(&mut staged, username, session_id, &meta);
+            let sb_req = build_southbound_request_from_items(
+                sb_changes,
+                staged.persisted.commit_seq + 1,
+                username,
+                session_id,
+                &resolved_meta,
+            );
+            if !changed_targets.is_empty() {
+                if let Err(reason) = sb.validate(&sb_req).await {
+                    sb.abort(&sb_req.tx_id, &reason).await;
+                    return Err(NetconfError::operation_failed(reason));
+                }
+            }
             let deadline_ms = Utc::now().timestamp_millis() + (timeout_secs as i64 * 1000);
             staged.persisted.pending_commit = PendingCommitState::Pending {
                 persist_id: persist,
@@ -1257,7 +1542,7 @@ impl DatastoreEngine {
                             source_host,
                         },
                         datastore: "running".to_string(),
-                        targets: changed_targets,
+                        targets: changed_targets.clone(),
                         writer_origin: resolved_meta.writer_origin,
                         tx_id: resolved_meta.tx_id,
                         traceparent: resolved_meta.traceparent,
@@ -1275,8 +1560,31 @@ impl DatastoreEngine {
                 },
             );
 
-            self.commit_staged(&mut guard, staged, prev_len)
-                .map_err(|e| NetconfError::operation_failed(e.to_string()))?;
+            if let Err(e) = self.commit_staged(&mut guard, staged, prev_len) {
+                if !changed_targets.is_empty() {
+                    sb.abort(&sb_req.tx_id, &e.to_string()).await;
+                }
+                return Err(NetconfError::operation_failed(e.to_string()));
+            }
+            if !changed_targets.is_empty() {
+                match sb.apply(&sb_req).await {
+                    Ok(entries) => {
+                        for entry in entries {
+                            guard.operational_overrides.insert(
+                                crate::southbound::op_state_key(entry.kind, &entry.id),
+                                entry,
+                            );
+                        }
+                    }
+                    Err(err_msg) => {
+                        let degraded = crate::southbound::build_degraded_operational_entries(
+                            &sb_req.changes,
+                            &err_msg,
+                        );
+                        guard.operational_overrides.extend(degraded);
+                    }
+                }
+            }
             return Ok(());
         }
 
@@ -1289,6 +1597,19 @@ impl DatastoreEngine {
         );
         let (changed_targets, resolved_meta) =
             promote_candidate_to_running(&mut staged, username, session_id, &meta);
+        let sb_req = build_southbound_request_from_items(
+            sb_changes,
+            staged.persisted.commit_seq + 1,
+            username,
+            session_id,
+            &resolved_meta,
+        );
+        if !changed_targets.is_empty() {
+            if let Err(reason) = sb.validate(&sb_req).await {
+                sb.abort(&sb_req.tx_id, &reason).await;
+                return Err(NetconfError::operation_failed(reason));
+            }
+        }
         if was_pending {
             staged.persisted.pending_commit = PendingCommitState::Idle;
         }
@@ -1303,7 +1624,7 @@ impl DatastoreEngine {
                         source_host,
                     },
                     datastore: "running".to_string(),
-                    targets: changed_targets,
+                    targets: changed_targets.clone(),
                     writer_origin: resolved_meta.writer_origin,
                     tx_id: resolved_meta.tx_id,
                     traceparent: resolved_meta.traceparent,
@@ -1321,8 +1642,31 @@ impl DatastoreEngine {
                 },
             );
         }
-        self.commit_staged(&mut guard, staged, prev_len)
-            .map_err(|e| NetconfError::operation_failed(e.to_string()))?;
+        if let Err(e) = self.commit_staged(&mut guard, staged, prev_len) {
+            if !changed_targets.is_empty() {
+                sb.abort(&sb_req.tx_id, &e.to_string()).await;
+            }
+            return Err(NetconfError::operation_failed(e.to_string()));
+        }
+        if !changed_targets.is_empty() {
+            match sb.apply(&sb_req).await {
+                Ok(entries) => {
+                    for entry in entries {
+                        guard.operational_overrides.insert(
+                            crate::southbound::op_state_key(entry.kind, &entry.id),
+                            entry,
+                        );
+                    }
+                }
+                Err(err_msg) => {
+                    let degraded = crate::southbound::build_degraded_operational_entries(
+                        &sb_req.changes,
+                        &err_msg,
+                    );
+                    guard.operational_overrides.extend(degraded);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -2255,6 +2599,268 @@ pub fn render_datastore_xml_with_provenance(
         }
         xml.push_str(&format!(
             "<ManagedElement xmlns=\"{OCU_NRM_NS}\">{cu_inner}</ManagedElement>"
+        ));
+    }
+
+    xml
+}
+
+fn check_edit_nacm(
+    nacm: &crate::nacm::NacmEngine,
+    identity: &crate::nacm::ClientIdentity,
+    edit: &ObjectEdit,
+) -> Result<(), NetconfError> {
+    let module_name = match edit.kind {
+        ManagedFunctionKind::NRCellDU => "demo-nrcelldu",
+        _ => "_3gpp-nr-nrm-nrcellcu",
+    };
+    if edit.administrative_state.is_some() {
+        let p = leaf_target_path(edit.kind, &edit.id, "administrativeState");
+        nacm.check_write_path(identity, module_name, &p, crate::nacm::AccessOp::Update)?;
+    }
+    if edit.gpu_accelerator_profile.is_some() {
+        let p = leaf_target_path(edit.kind, &edit.id, "gpuAcceleratorProfile");
+        nacm.check_write_path(identity, module_name, &p, crate::nacm::AccessOp::Update)?;
+    }
+    if edit.ai_rrm_policy_id.is_some() {
+        let p = leaf_target_path(edit.kind, &edit.id, "aiRrmPolicyId");
+        nacm.check_write_path(identity, module_name, &p, crate::nacm::AccessOp::Update)?;
+    }
+    Ok(())
+}
+
+fn build_southbound_request(
+    edits: &[ObjectEdit],
+    commit_seq: u64,
+    username: &str,
+    session_id: u64,
+    meta: &WriteMeta,
+) -> crate::southbound::SouthboundTxRequest {
+    let changes = edits
+        .iter()
+        .map(|e| crate::southbound::SouthboundChangeItem {
+            kind: e.kind,
+            id: e.id.clone(),
+            target_path: format!("{}/{}[id='{}']", e.kind.module_prefix(), e.kind.xml_tag(), e.id),
+            administrative_state: e.administrative_state.clone(),
+            gpu_accelerator_profile: e.gpu_accelerator_profile.clone(),
+            ai_rrm_policy_id: e.ai_rrm_policy_id.clone(),
+        })
+        .collect();
+    build_southbound_request_from_items(changes, commit_seq, username, session_id, meta)
+}
+
+fn build_southbound_request_from_items(
+    changes: Vec<crate::southbound::SouthboundChangeItem>,
+    commit_seq: u64,
+    username: &str,
+    session_id: u64,
+    meta: &WriteMeta,
+) -> crate::southbound::SouthboundTxRequest {
+    let tx_id = meta
+        .tx_id
+        .clone()
+        .unwrap_or_else(|| format!("sb-seq-{commit_seq}"));
+    crate::southbound::SouthboundTxRequest {
+        tx_id,
+        commit_seq,
+        writer_principal: username.to_string(),
+        session_id,
+        writer_origin: meta.writer_origin.as_str().to_string(),
+        changes,
+    }
+}
+
+fn diff_southbound_changes(
+    before_du: &BTreeMap<String, String>,
+    before_du_ext: &BTreeMap<String, ManagedAttributes>,
+    before_cu: &BTreeMap<String, CuObjectRecord>,
+    after_du: &BTreeMap<String, String>,
+    after_du_ext: &BTreeMap<String, ManagedAttributes>,
+    after_cu: &BTreeMap<String, CuObjectRecord>,
+) -> Vec<crate::southbound::SouthboundChangeItem> {
+    let mut items = Vec::new();
+    for (id, st) in after_du {
+        let du_changed = before_du.get(id) != Some(st)
+            || before_du_ext.get(id) != after_du_ext.get(id);
+        if du_changed {
+            let ext = after_du_ext.get(id);
+            items.push(crate::southbound::SouthboundChangeItem {
+                kind: ManagedFunctionKind::NRCellDU,
+                id: id.clone(),
+                target_path: format!("/demo-nrcelldu:managed-element/NRCellDU[id='{id}']"),
+                administrative_state: Some(st.clone()),
+                gpu_accelerator_profile: ext.and_then(|x| x.gpu_accelerator_profile.clone()),
+                ai_rrm_policy_id: ext.and_then(|x| x.ai_rrm_policy_id.clone()),
+            });
+        }
+    }
+    for (k, rec) in after_cu {
+        if before_cu.get(k) != Some(rec) {
+            items.push(crate::southbound::SouthboundChangeItem {
+                kind: rec.kind,
+                id: rec.id.clone(),
+                target_path: format!("{}/{}[id='{}']", rec.kind.module_prefix(), rec.kind.xml_tag(), rec.id),
+                administrative_state: rec.attrs.administrative_state.clone(),
+                gpu_accelerator_profile: rec.attrs.gpu_accelerator_profile.clone(),
+                ai_rrm_policy_id: rec.attrs.ai_rrm_policy_id.clone(),
+            });
+        }
+    }
+    items
+}
+
+fn render_nmda_xml(
+    du_cells: &BTreeMap<String, String>,
+    du_ext: &BTreeMap<String, ManagedAttributes>,
+    cu_objects: &BTreeMap<String, CuObjectRecord>,
+    provenance: Option<&BTreeMap<String, LeafProvenance>>,
+    op_overrides: Option<&BTreeMap<String, crate::southbound::OperationalStateEntry>>,
+    config_filter: Option<bool>,
+    with_origin: bool,
+) -> String {
+    let include_config = config_filter != Some(false);
+    let include_state = op_overrides.is_some() && config_filter != Some(true);
+    let or_ns = if with_origin {
+        format!(" xmlns:or=\"{}\"", crate::yang::ORIGIN_NS)
+    } else {
+        String::new()
+    };
+    let intended_attr = if with_origin {
+        " or:origin=\"or:intended\""
+    } else {
+        ""
+    };
+
+    let mut du_inner = String::new();
+    for (id, state) in du_cells {
+        let mut attrs_xml = String::new();
+        if include_config {
+            let admin_attrs = format_prov_attrs(
+                provenance,
+                &leaf_prov_key(ManagedFunctionKind::NRCellDU, id, "administrativeState"),
+            );
+            attrs_xml.push_str(&format!(
+                "<administrativeState{intended_attr}{admin_attrs}>{}</administrativeState>",
+                xml_escape(state)
+            ));
+            if let Some(ext) = du_ext.get(id) {
+                if let Some(ref gpu) = ext.gpu_accelerator_profile {
+                    let gpu_attrs = format_prov_attrs(
+                        provenance,
+                        &leaf_prov_key(ManagedFunctionKind::NRCellDU, id, "gpuAcceleratorProfile"),
+                    );
+                    attrs_xml.push_str(&format!(
+                        "<gpuAcceleratorProfile{intended_attr}{gpu_attrs}>{}</gpuAcceleratorProfile>",
+                        xml_escape(gpu)
+                    ));
+                }
+                if let Some(ref pol) = ext.ai_rrm_policy_id {
+                    let pol_attrs = format_prov_attrs(
+                        provenance,
+                        &leaf_prov_key(ManagedFunctionKind::NRCellDU, id, "aiRrmPolicyId"),
+                    );
+                    attrs_xml.push_str(&format!(
+                        "<aiRrmPolicyId{intended_attr}{pol_attrs}>{}</aiRrmPolicyId>",
+                        xml_escape(pol)
+                    ));
+                }
+            }
+        }
+
+        let mut slice_xml = String::new();
+        if include_state {
+            let op_entry = op_overrides
+                .and_then(|m| {
+                    m.get(&crate::southbound::op_state_key(
+                        ManagedFunctionKind::NRCellDU,
+                        id,
+                    ))
+                })
+                .cloned()
+                .unwrap_or_else(|| {
+                    crate::southbound::OperationalStateEntry::default_from_admin(
+                        ManagedFunctionKind::NRCellDU,
+                        id,
+                        state,
+                    )
+                });
+            attrs_xml.push_str(&op_entry.render_operational_attrs_xml(with_origin));
+            slice_xml = op_entry.render_slice_pm_xml(with_origin);
+        }
+
+        du_inner.push_str(&format!(
+            "<NRCellDU><id>{}</id><attributes>{attrs_xml}</attributes>{slice_xml}</NRCellDU>",
+            xml_escape(id)
+        ));
+    }
+
+    let mut xml = format!("<managed-element xmlns=\"{DEMO_NS}\"{or_ns}>{du_inner}</managed-element>");
+
+    if !cu_objects.is_empty() {
+        let mut cu_inner = String::new();
+        for rec in cu_objects.values() {
+            let tag = rec.kind.xml_tag();
+            let mut attrs_xml = String::new();
+            if include_config {
+                if let Some(ref st) = rec.attrs.administrative_state {
+                    let a = format_prov_attrs(
+                        provenance,
+                        &leaf_prov_key(rec.kind, &rec.id, "administrativeState"),
+                    );
+                    attrs_xml.push_str(&format!(
+                        "<administrativeState{intended_attr}{a}>{}</administrativeState>",
+                        xml_escape(st)
+                    ));
+                }
+                if let Some(ref gpu) = rec.attrs.gpu_accelerator_profile {
+                    let a = format_prov_attrs(
+                        provenance,
+                        &leaf_prov_key(rec.kind, &rec.id, "gpuAcceleratorProfile"),
+                    );
+                    attrs_xml.push_str(&format!(
+                        "<gpuAcceleratorProfile{intended_attr}{a}>{}</gpuAcceleratorProfile>",
+                        xml_escape(gpu)
+                    ));
+                }
+                if let Some(ref pol) = rec.attrs.ai_rrm_policy_id {
+                    let a = format_prov_attrs(
+                        provenance,
+                        &leaf_prov_key(rec.kind, &rec.id, "aiRrmPolicyId"),
+                    );
+                    attrs_xml.push_str(&format!(
+                        "<aiRrmPolicyId{intended_attr}{a}>{}</aiRrmPolicyId>",
+                        xml_escape(pol)
+                    ));
+                }
+            }
+            let mut slice_xml = String::new();
+            if include_state {
+                let admin_default = rec
+                    .attrs
+                    .administrative_state
+                    .as_deref()
+                    .unwrap_or("LOCKED");
+                let op_entry = op_overrides
+                    .and_then(|m| m.get(&crate::southbound::op_state_key(rec.kind, &rec.id)))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        crate::southbound::OperationalStateEntry::default_from_admin(
+                            rec.kind,
+                            &rec.id,
+                            admin_default,
+                        )
+                    });
+                attrs_xml.push_str(&op_entry.render_operational_attrs_xml(with_origin));
+                slice_xml = op_entry.render_slice_pm_xml(with_origin);
+            }
+            cu_inner.push_str(&format!(
+                "<{tag}><id>{}</id><attributes>{attrs_xml}</attributes>{slice_xml}</{tag}>",
+                xml_escape(&rec.id)
+            ));
+        }
+        xml.push_str(&format!(
+            "<ManagedElement xmlns=\"{OCU_NRM_NS}\"{or_ns}>{cu_inner}</ManagedElement>"
         ));
     }
 

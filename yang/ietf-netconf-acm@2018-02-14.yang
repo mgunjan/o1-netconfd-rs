@@ -1,0 +1,45 @@
+module ietf-netconf-acm {
+  yang-version 1.1;
+  namespace "urn:ietf:params:xml:ns:yang:ietf-netconf-acm";
+  prefix nacm;
+
+  revision 2018-02-14 {
+    description "RFC 8341 Network Configuration Access Control Model (NACM).";
+  }
+
+  container nacm {
+    leaf enable-nacm {
+      type boolean;
+    }
+    leaf read-default {
+      type enumeration {
+        enum permit;
+        enum deny;
+      }
+    }
+    leaf write-default {
+      type enumeration {
+        enum permit;
+        enum deny;
+      }
+    }
+    leaf exec-default {
+      type enumeration {
+        enum permit;
+        enum deny;
+      }
+    }
+    leaf denied-operations {
+      config false;
+      type uint32;
+    }
+    leaf denied-data-writes {
+      config false;
+      type uint32;
+    }
+    leaf denied-notifications {
+      config false;
+      type uint32;
+    }
+  }
+}

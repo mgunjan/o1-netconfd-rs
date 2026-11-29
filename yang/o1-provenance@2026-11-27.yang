@@ -1,0 +1,22 @@
+module o1-provenance {
+  yang-version 1.1;
+  namespace "urn:o1:provenance:1.0";
+  prefix o1p;
+
+  revision 2026-11-27 {
+    description "RFC 7952 causal write provenance metadata annotations for O-RAN O1 and AI-RAN.";
+  }
+
+  container provenance-chain-status {
+    config false;
+    leaf chain-valid {
+      type boolean;
+    }
+    leaf entries {
+      type uint64;
+    }
+    leaf head-hash {
+      type string;
+    }
+  }
+}
