@@ -181,19 +181,19 @@ async fn issue4_yang11_validate_xpath_yang_library_and_get_schema() {
     );
     assert!(handle_rpc(&val_running, &engine, "smo", sid, None).await.reply_xml.contains("<ok/>"));
 
-    let val_oran_sync = format!(
+    let val_sync = format!(
         "<rpc xmlns=\"{NETCONF_BASE_NS}\" message-id=\"3\">\
            <validate><source><config>\
-             <sync xmlns=\"urn:o-ran:sync:1.0\"><ptp-config><domain-number>24</domain-number><ptp-profile>G_8275_1</ptp-profile></ptp-config></sync>\
+             <sync xmlns=\"urn:mgunjan:o1-netconfd-rs:sync-example:1.0\"><ptp-config><domain-number>24</domain-number><ptp-profile>G_8275_1</ptp-profile></ptp-config></sync>\
            </config></source></validate>\
          </rpc>"
     );
-    assert!(handle_rpc(&val_oran_sync, &engine, "smo", sid, None).await.reply_xml.contains("<ok/>"));
+    assert!(handle_rpc(&val_sync, &engine, "smo", sid, None).await.reply_xml.contains("<ok/>"));
 
     let val_bad_sync = format!(
         "<rpc xmlns=\"{NETCONF_BASE_NS}\" message-id=\"4\">\
            <validate><source><config>\
-             <sync xmlns=\"urn:o-ran:sync:1.0\"><ptp-config><ptp-profile>INVALID_PROFILE</ptp-profile></ptp-config></sync>\
+             <sync xmlns=\"urn:mgunjan:o1-netconfd-rs:sync-example:1.0\"><ptp-config><ptp-profile>INVALID_PROFILE</ptp-profile></ptp-config></sync>\
            </config></source></validate>\
          </rpc>"
     );
@@ -217,21 +217,21 @@ async fn issue4_yang11_validate_xpath_yang_library_and_get_schema() {
     );
     let ylib_res = handle_rpc(&xp_ylib, &engine, "smo", sid, None).await;
     assert!(ylib_res.reply_xml.contains("urn:ietf:params:xml:ns:yang:ietf-yang-library"));
-    assert!(ylib_res.reply_xml.contains("<name>_3gpp-nr-nrm-nrcellcu</name>"));
-    assert!(ylib_res.reply_xml.contains("<name>o-ran-sync</name>"));
+    assert!(ylib_res.reply_xml.contains("<name>mgunjan-nrcellcu</name>"));
+    assert!(ylib_res.reply_xml.contains("<name>mgunjan-sync-example</name>"));
 
-    // 4. RFC 6022 <get-schema> retrieves the YANG 1.1 source for o-ran-sync
+    // 4. RFC 6022 <get-schema> retrieves the YANG 1.1 source for mgunjan-sync-example
     let get_schema = format!(
         "<rpc xmlns=\"{NETCONF_BASE_NS}\" message-id=\"7\">\
            <get-schema xmlns=\"urn:ietf:params:xml:ns:yang:ietf-netconf-monitoring\">\
-             <identifier>o-ran-sync</identifier>\
-             <version>2024-07-15</version>\
+             <identifier>mgunjan-sync-example</identifier>\
+             <version>2026-11-27</version>\
              <format>yang</format>\
            </get-schema>\
          </rpc>"
     );
     let schema_res = handle_rpc(&get_schema, &engine, "smo", sid, None).await;
-    assert!(schema_res.reply_xml.contains("module o-ran-sync"));
+    assert!(schema_res.reply_xml.contains("module mgunjan-sync-example"));
     assert!(schema_res.reply_xml.contains("yang-version 1.1;"));
 }
 
@@ -460,7 +460,7 @@ async fn issue7_unix_socket_two_phase_southbound_bus_and_nmda_operational_t4() {
     let fa_flag = fail_apply_t4.clone();
     let ab_flag = saw_abort.clone();
 
-    // Spawn mock OCUDU / nextgsim radio subscriber over Unix-domain socket (zero /dev/shm!)
+    // Spawn mock OCUDU / nextgsim radio subscriber over Unix-domain socket
     let radio_daemon = tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = listener.accept().await else {
@@ -519,14 +519,6 @@ async fn issue7_unix_socket_two_phase_southbound_bus_and_nmda_operational_t4() {
                                         prb_used_pct: 71,
                                         active_ues: 64,
                                     }],
-                                    feeder_link_state: None,
-                                    rtt_ms: None,
-                                    doppler_shift_hz: None,
-                                    battery_soc_pct: None,
-                                    active_targets: None,
-                                    range_resolution_cm: None,
-                                    velocity_resolution_cms: None,
-                                    sensing_confidence_pct: None,
                                     last_error: None,
                                 })
                                 .collect();

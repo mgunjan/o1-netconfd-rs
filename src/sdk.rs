@@ -1,5 +1,5 @@
-//! Ergonomic embeddable Rust SDK (`O1ServerBuilder`) and multi-node 6G Fleet Simulator
-//! (`FleetSimulator` for AI-RAN, Regenerative LEO NTN, and 6G ISAC scale testing).
+//! Ergonomic embeddable Rust SDK (`O1ServerBuilder`) and multi-node O1 Fleet Simulator
+//! (`spawn_o1_fleet` for multi-cell SMO / rApp / RIC scale testing).
 //!
 //! # Quickstart: Embed an O1 / NETCONF Server in 12 Lines
 //! ```no_run
@@ -18,7 +18,7 @@
 
 use crate::datastore::{DatastoreEngine, ManagedFunctionKind, ObjectEdit, WriteMeta, WriterOrigin};
 use crate::nacm::NacmConfig;
-use crate::southbound::{SouthboundSubscriber, UnixSocketSouthboundBus};
+use crate::southbound::{LocalRadioSimulator, SouthboundSubscriber, UnixSocketSouthboundBus};
 use crate::ssh::{build_server_config_pub, NetconfSshServer};
 use crate::tls;
 use anyhow::Result;
@@ -229,15 +229,14 @@ impl O1Server {
 }
 
 // ============================================================================
-// Multi-Node 6G Fleet Simulator (`--fleet <N>`: AI-RAN + NTN + ISAC)
+// Multi-Node O1 Fleet Simulator (`--fleet <N>`)
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum FleetNodeArchetype {
-    AiRanCuDu,
-    LeoNtnRegenerative,
-    Isac6gSensing,
+    RanOdu,
+    RanOcu,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -252,12 +251,17 @@ pub struct FleetNodeDescriptor {
 pub struct RunningFleet {
     pub nodes: Vec<FleetNodeDescriptor>,
     engines: Vec<DatastoreEngine>,
+    radios: Vec<Arc<LocalRadioSimulator>>,
     tasks: Vec<JoinHandle<()>>,
 }
 
 impl RunningFleet {
     pub fn engines(&self) -> &[DatastoreEngine] {
         &self.engines
+    }
+
+    pub fn radios(&self) -> &[Arc<LocalRadioSimulator>] {
+        &self.radios
     }
 
     pub fn shutdown(&mut self) {
@@ -274,36 +278,39 @@ impl Drop for RunningFleet {
 }
 
 /// Spawn `count` isolated O1 NETCONF-over-SSH servers in a single async Rust process
-/// (<1 MB overhead per node) pre-populated across AI-RAN GPU `O-CU`/`O-DU`, Regenerative LEO `NTN`,
-/// and 6G `ISAC` sensing archetypes!
-pub async fn spawn_6g_fleet(
+/// across O-DU (`NRCellDU`) and O-CU (`NRCellCU`) node archetypes.
+pub async fn spawn_o1_fleet(
     state_root: &Path,
     bind_host: &str,
     base_port: u16,
     count: usize,
-    users: HashMap<String, String>,
+    mut users: HashMap<String, String>,
 ) -> Result<RunningFleet> {
     std::fs::create_dir_all(state_root)?;
+    users.entry("smo".to_string()).or_insert_with(|| "smopass".to_string());
+    users.entry("ops2".to_string()).or_insert_with(|| "ops2pass".to_string());
     let users_arc = Arc::new(users);
     let ssh_cfg = Arc::new(build_server_config_pub()?);
 
     let mut nodes = Vec::with_capacity(count);
     let mut engines = Vec::with_capacity(count);
+    let mut radios = Vec::with_capacity(count);
     let mut tasks = Vec::with_capacity(count);
 
     for idx in 0..count {
-        let archetype = match idx % 3 {
-            0 => FleetNodeArchetype::AiRanCuDu,
-            1 => FleetNodeArchetype::LeoNtnRegenerative,
-            _ => FleetNodeArchetype::Isac6gSensing,
+        let archetype = if idx % 2 == 0 {
+            FleetNodeArchetype::RanOdu
+        } else {
+            FleetNodeArchetype::RanOcu
         };
         let node_id = match archetype {
-            FleetNodeArchetype::AiRanCuDu => format!("airan-gnb-{idx:03}"),
-            FleetNodeArchetype::LeoNtnRegenerative => format!("leo-sat-{idx:03}"),
-            FleetNodeArchetype::Isac6gSensing => format!("isac-node-{idx:03}"),
+            FleetNodeArchetype::RanOdu => format!("ran-odu-{idx:03}"),
+            FleetNodeArchetype::RanOcu => format!("ran-ocu-{idx:03}"),
         };
         let state_file = state_root.join(&node_id).join("state.json");
         let engine = DatastoreEngine::open(&state_file, true)?;
+        let radio = Arc::new(LocalRadioSimulator::new());
+        engine.set_southbound(radio.clone()).await;
         seed_archetype_baseline(&engine, idx, archetype).await?;
         engine.spawn_timeout_watcher();
 
@@ -332,12 +339,14 @@ pub async fn spawn_6g_fleet(
             state_file,
         });
         engines.push(engine);
+        radios.push(radio);
         tasks.push(jh);
     }
 
     Ok(RunningFleet {
         nodes,
         engines,
+        radios,
         tasks,
     })
 }
@@ -349,40 +358,20 @@ async fn seed_archetype_baseline(
 ) -> Result<()> {
     let mut base_edit = ObjectEdit::new(ManagedFunctionKind::NRCellDU, format!("cell-{}", idx + 1));
     base_edit.administrative_state = Some("UNLOCKED".to_string());
+    base_edit.rrm_policy_id = Some("rrm-default".to_string());
 
-    let specialized = match archetype {
-        FleetNodeArchetype::AiRanCuDu => {
-            let mut cu = ObjectEdit::new(ManagedFunctionKind::NRCellCU, format!("cu-cell-{}", idx + 1));
-            cu.administrative_state = Some("UNLOCKED".to_string());
-            cu.gpu_accelerator_profile = Some("AERIAL_CUDA".to_string());
-            cu.ai_rrm_policy_id = Some("airan-energy-v1".to_string());
-            cu
-        }
-        FleetNodeArchetype::LeoNtnRegenerative => {
-            let mut ntn = ObjectEdit::new(ManagedFunctionKind::NTNFunction, format!("ntn-leo-{}", idx + 1));
-            ntn.administrative_state = Some("UNLOCKED".to_string());
-            ntn.orbit_type = Some("LEO".to_string());
-            ntn.payload_mode = Some("REGENERATIVE_DU".to_string());
-            ntn.beam_footprint_mode = Some("EARTH_FIXED".to_string());
-            ntn.ephemeris_epoch = Some("2026-12-02T17:00:00Z".to_string());
-            ntn.k_offset_ms = Some(42);
-            ntn
-        }
-        FleetNodeArchetype::Isac6gSensing => {
-            let mut isac = ObjectEdit::new(ManagedFunctionKind::ISACFunction, format!("isac-sense-{}", idx + 1));
-            isac.administrative_state = Some("UNLOCKED".to_string());
-            isac.sensing_mode = Some("MONOSTATIC".to_string());
-            isac.sensing_waveform = Some("OFDM_JOINT".to_string());
-            isac.sensing_prb_budget_pct = Some(20);
-            isac.privacy_mask_id = Some("faa-uav-corridor-1".to_string());
-            isac
-        }
-    };
+    let mut edits = vec![base_edit];
+    if archetype == FleetNodeArchetype::RanOcu {
+        let mut cu = ObjectEdit::new(ManagedFunctionKind::NRCellCU, format!("cu-cell-{}", idx + 1));
+        cu.administrative_state = Some("UNLOCKED".to_string());
+        cu.rrm_policy_id = Some("rrm-cu-default".to_string());
+        edits.push(cu);
+    }
 
     engine
         .edit_objects_with_meta(
             "running",
-            &[base_edit, specialized],
+            &edits,
             "bootstrap",
             0,
             None,

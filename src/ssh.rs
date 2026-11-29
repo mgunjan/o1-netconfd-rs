@@ -157,6 +157,21 @@ impl Handler for NetconfConnection {
             )
             .await;
 
+            if outcome.close_after {
+                if let Some(abort) = self.subscription_abort.take() {
+                    abort.abort();
+                }
+                self.yang_push_subs.abort_all();
+                if let Some(sid) = self.session_id.take() {
+                    let _ = self.engine.on_session_closed(sid).await;
+                }
+                let reply_bytes = encode_frame(&outcome.reply_xml, self.framing);
+                session.data(channel_id, CryptoVec::from_slice(&reply_bytes))?;
+                session.eof(channel_id)?;
+                session.close(channel_id)?;
+                break;
+            }
+
             let reply_bytes = encode_frame(&outcome.reply_xml, self.framing);
             session.data(channel_id, CryptoVec::from_slice(&reply_bytes))?;
             for imm in &outcome.immediate_notifications {
@@ -225,19 +240,6 @@ impl Handler for NetconfConnection {
                     }
                 });
                 self.subscription_abort = Some(jh.abort_handle());
-            }
-
-            if outcome.close_after {
-                if let Some(abort) = self.subscription_abort.take() {
-                    abort.abort();
-                }
-                self.yang_push_subs.abort_all();
-                if let Some(sid) = self.session_id.take() {
-                    let _ = self.engine.on_session_closed(sid).await;
-                }
-                session.eof(channel_id)?;
-                session.close(channel_id)?;
-                break;
             }
         }
         Ok(())
@@ -527,8 +529,8 @@ mod tests {
             channel.request_subsystem(true, "netconf").await.unwrap();
             let mut rx_buf = Vec::new();
             let server_hello = read_netconf_frame(&mut channel, &mut rx_buf, FramingMode::Base10).await;
-            assert!(server_hello.contains("urn:ietf:params:netconf:capability:with-provenance:1.0"));
-            assert!(server_hello.contains("urn:ietf:params:netconf:capability:txid:1.0"));
+            assert!(server_hello.contains("urn:mgunjan:o1-netconfd-rs:capability:with-provenance:1.0"));
+            assert!(server_hello.contains("urn:mgunjan:o1-netconfd-rs:capability:txid:1.0"));
             let client_hello = format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
                  <hello xmlns=\"{NETCONF_BASE_NS}\">\
@@ -638,7 +640,7 @@ mod tests {
             channel.request_subsystem(true, "netconf").await.unwrap();
             let mut rx_buf = Vec::new();
             let hello = read_netconf_frame(&mut channel, &mut rx_buf, FramingMode::Base10).await;
-            assert!(hello.contains("urn:3gpp:sa5:_3gpp-nr-nrm-nrcellcu"));
+            assert!(hello.contains("urn:mgunjan:o1-netconfd-rs:nrcellcu"));
             let client_hello = format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
                  <hello xmlns=\"{NETCONF_BASE_NS}\">\
@@ -655,7 +657,7 @@ mod tests {
             (session, channel, rx_buf)
         };
 
-        // Phase 1: Boot server, commit GPU O-CU + O-DU baseline, then start confirmed commit & simulate pod crash
+        // Phase 1: Boot server, commit O-CU + O-DU baseline, then start confirmed commit & simulate pod crash
         let eng1 = DatastoreEngine::open(&state_path, true).unwrap();
         let (addr1, srv_task1) = spawn_server(eng1, users_arc.clone()).await;
 
@@ -663,10 +665,10 @@ mod tests {
         let baseline_rpc = format!(
             "<rpc xmlns=\"{NETCONF_BASE_NS}\" message-id=\"1\" tx-id=\"tx-cu-base\">\
                <edit-config><target><running/></target><config>\
-                 <ManagedElement xmlns=\"urn:3gpp:sa5:_3gpp-nr-nrm-nrcellcu\">\
+                 <ManagedElement xmlns=\"urn:mgunjan:o1-netconfd-rs:nrcellcu\">\
                    <GNBCUCPFunction><id>cucp-1</id><attributes><administrativeState>UNLOCKED</administrativeState></attributes></GNBCUCPFunction>\
-                   <GNBCUUPFunction><id>cuup-1</id><attributes><gpuAcceleratorProfile>DOCA_DPU</gpuAcceleratorProfile></attributes></GNBCUUPFunction>\
-                   <NRCellCU><id>cu-cell-1</id><attributes><administrativeState>UNLOCKED</administrativeState><gpuAcceleratorProfile>AERIAL_CUDA</gpuAcceleratorProfile><aiRrmPolicyId>rrm-base</aiRrmPolicyId></attributes></NRCellCU>\
+                   <GNBCUUPFunction><id>cuup-1</id><attributes><rrmPolicyId>rrm-up-1</rrmPolicyId></attributes></GNBCUUPFunction>\
+                   <NRCellCU><id>cu-cell-1</id><attributes><administrativeState>UNLOCKED</administrativeState><rrmPolicyId>rrm-base</rrmPolicyId></attributes></NRCellCU>\
                  </ManagedElement>\
                </config></edit-config>\
              </rpc>"
@@ -693,7 +695,7 @@ mod tests {
                  <managed-element xmlns=\"urn:demo:o1:nrcelldu\">\
                    <NRCellDU><id>cell-1</id><attributes><administrativeState>LOCKED</administrativeState></attributes></NRCellDU>\
                  </managed-element>\
-                 <ManagedElement xmlns=\"urn:3gpp:sa5:_3gpp-nr-nrm-nrcellcu\">\
+                 <ManagedElement xmlns=\"urn:mgunjan:o1-netconfd-rs:nrcellcu\">\
                    <NRCellCU><id>cu-cell-1</id><attributes><administrativeState>LOCKED</administrativeState></attributes></NRCellCU>\
                  </ManagedElement>\
                </config></edit-config>\
@@ -744,8 +746,8 @@ mod tests {
         assert!(prov_reply.contains("o1p:owner=\"ops2\""));
         assert!(prov_reply.contains("o1p:tx-id=\"tx-du-ops2\""));
         assert!(prov_reply.contains("o1p:owner=\"smo\""));
-        assert!(prov_reply.contains("AERIAL_CUDA"));
-        assert!(prov_reply.contains("DOCA_DPU"));
+        assert!(prov_reply.contains("rrm-base"));
+        assert!(prov_reply.contains("rrm-up-1"));
 
         // Verify replay contains <changed-by><server/></changed-by> + server-rollback
         let sub_rpc = format!(

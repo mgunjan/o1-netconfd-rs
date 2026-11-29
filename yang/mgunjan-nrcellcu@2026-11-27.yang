@@ -1,10 +1,13 @@
-module _3gpp-nr-nrm-nrcellcu {
+module mgunjan-nrcellcu {
   yang-version 1.1;
-  namespace "urn:3gpp:sa5:_3gpp-nr-nrm-nrcellcu";
-  prefix nrcellcu3gpp;
+  namespace "urn:mgunjan:o1-netconfd-rs:nrcellcu";
+  prefix mgnrcellcu;
 
   revision 2026-11-27 {
-    description "3GPP TS 28.541 O-CU NRM (GNBCUCPFunction, GNBCUUPFunction, NRCellCU) + GPU AI-RAN & NMDA operational state.";
+    description
+      "Author-namespaced simplified O-CU cell management YANG 1.1 model
+       (GNBCUCPFunction, GNBCUUPFunction, NRCellCU) with NMDA operational state.
+       Not a normative 3GPP SA5 module.";
   }
 
   container ManagedElement {
@@ -21,14 +24,7 @@ module _3gpp-nr-nrm-nrcellcu {
             enum SHUTTINGDOWN;
           }
         }
-        leaf gpuAcceleratorProfile {
-          type enumeration {
-            enum NONE;
-            enum AERIAL_CUDA;
-            enum DOCA_DPU;
-          }
-        }
-        leaf aiRrmPolicyId {
+        leaf rrmPolicyId {
           type string;
         }
         leaf operationalState {
@@ -53,14 +49,7 @@ module _3gpp-nr-nrm-nrcellcu {
             enum SHUTTINGDOWN;
           }
         }
-        leaf gpuAcceleratorProfile {
-          type enumeration {
-            enum NONE;
-            enum AERIAL_CUDA;
-            enum DOCA_DPU;
-          }
-        }
-        leaf aiRrmPolicyId {
+        leaf rrmPolicyId {
           type string;
         }
         leaf operationalState {
@@ -85,14 +74,7 @@ module _3gpp-nr-nrm-nrcellcu {
             enum SHUTTINGDOWN;
           }
         }
-        leaf gpuAcceleratorProfile {
-          type enumeration {
-            enum NONE;
-            enum AERIAL_CUDA;
-            enum DOCA_DPU;
-          }
-        }
-        leaf aiRrmPolicyId {
+        leaf rrmPolicyId {
           type string;
         }
         leaf operationalState {

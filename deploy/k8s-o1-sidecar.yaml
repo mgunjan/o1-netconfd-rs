@@ -1,20 +1,19 @@
-# Drop-in Kubernetes Sidecar for GPU AI-RAN (`O-CU` / `O-DU`), Regenerative NTN, or 6G ISAC Pods
-# Zero `/dev/shm` contention with NVIDIA Aerial CUDA IPC or DPDK hugepages.
+# Example Kubernetes Sidecar Deployment for an O-RAN O-DU / O-CU Workload
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: airan-odu-with-o1-sidecar
+  name: ran-odu-with-o1-sidecar
   labels:
-    app: airan-odu
+    app: ran-odu
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app: airan-odu
+      app: ran-odu
   template:
     metadata:
       labels:
-        app: airan-odu
+        app: ran-odu
     spec:
       containers:
         - name: o1-netconfd-rs
@@ -36,10 +35,10 @@ spec:
           resources:
             requests:
               cpu: "50m"
-              memory: "24Mi"
+              memory: "32Mi"
             limits:
               cpu: "250m"
-              memory: "64Mi"
+              memory: "128Mi"
           volumeMounts:
             - name: o1-state
               mountPath: /var/lib/o1

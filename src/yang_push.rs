@@ -3,7 +3,7 @@
 
 use crate::datastore::{
     xml_escape, ChangedBy, DatastoreEngine, NetconfError, NotificationPayload, NotificationRecord,
-    NOTIF_WRAP_NS,
+    NOTIF_WRAP_NS, PROVENANCE_NS,
 };
 use crate::nacm::ClientIdentity;
 use crate::yang::{apply_xpath_filter, target_path_matches_xpath};
@@ -389,7 +389,7 @@ async fn format_record_as_push_change(
                  {edits_xml}\
                </yang-patch>\
              </datastore-changes>\
-             <provenance xmlns=\"urn:o1:provenance:1.0\">\
+             <provenance xmlns=\"{PROVENANCE_NS}\">\
                <writer-principal>{}</writer-principal>\
                <session-id>{sid_num}</session-id>\
                <writer-origin>{}</writer-origin>\

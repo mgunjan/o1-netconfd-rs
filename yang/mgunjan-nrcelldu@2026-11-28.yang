@@ -1,16 +1,20 @@
-module _3gpp-nr-nrm-nrcelldu {
+module mgunjan-nrcelldu {
   yang-version 1.1;
-  namespace "urn:3gpp:sa5:_3gpp-nr-nrm-nrcelldu";
-  prefix nrcelldu3gpp;
+  namespace "urn:mgunjan:o1-netconfd-rs:nrcelldu";
+  prefix mgnrcelldu;
 
   revision 2026-11-28 {
-    description "Official 3GPP TS 28.541 O-DU NRCellDU NRM YANG 1.1 module.";
+    description
+      "Author-namespaced simplified O-DU NRCellDU YANG 1.1 model for o1-netconfd-rs.
+       Not a normative 3GPP SA5 module.";
   }
 
   container ManagedElement {
     list NRCellDU {
       key "id";
-      leaf id { type string; }
+      leaf id {
+        type string;
+      }
       container attributes {
         leaf administrativeState {
           type enumeration {
@@ -19,14 +23,9 @@ module _3gpp-nr-nrm-nrcelldu {
             enum SHUTTINGDOWN;
           }
         }
-        leaf gpuAcceleratorProfile {
-          type enumeration {
-            enum NONE;
-            enum AERIAL_CUDA;
-            enum DOCA_DPU;
-          }
+        leaf rrmPolicyId {
+          type string;
         }
-        leaf aiRrmPolicyId { type string; }
         leaf operationalState {
           config false;
           type enumeration {

@@ -1,10 +1,13 @@
-module o-ran-sync {
+module mgunjan-sync-example {
   yang-version 1.1;
-  namespace "urn:o-ran:sync:1.0";
-  prefix o-ran-sync;
+  namespace "urn:mgunjan:o1-netconfd-rs:sync-example:1.0";
+  prefix mgsync;
 
-  revision 2024-07-15 {
-    description "O-RAN WG4 M-Plane timing & synchronization profile (PTP / SyncE).";
+  revision 2026-11-27 {
+    description
+      "Author-namespaced example timing and PTP synchronization YANG 1.1 schema
+       for testing generic <validate>, <get-schema>, and persistence.
+       Not an O-RAN Alliance specification module.";
   }
 
   container sync {

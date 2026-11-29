@@ -3,7 +3,7 @@
 
 use crate::datastore::{
     xml_escape, DatastoreEngine, ManagedFunctionKind, NetconfError, NotificationRecord, ObjectEdit,
-    WriteMeta, WriterOrigin, NOTIF_WRAP_NS, REPLAY_MOD_NS,
+    WriteMeta, WriterOrigin, NOTIF_WRAP_NS, PROVENANCE_NS, REPLAY_MOD_NS,
 };
 use crate::nacm::ClientIdentity;
 use crate::yang::{apply_subtree_filter, apply_xpath_filter};
@@ -30,6 +30,9 @@ pub struct RpcOutcome {
     pub immediate_notifications: Vec<String>,
 }
 
+pub const CAP_WITH_PROVENANCE: &str = "urn:mgunjan:o1-netconfd-rs:capability:with-provenance:1.0";
+pub const CAP_TXID: &str = "urn:mgunjan:o1-netconfd-rs:capability:txid:1.0";
+
 pub fn build_server_hello(session_id: u64) -> String {
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
@@ -42,23 +45,22 @@ pub fn build_server_hello(session_id: u64) -> String {
              <capability>urn:ietf:params:netconf:capability:confirmed-commit:1.1</capability>\
              <capability>urn:ietf:params:netconf:capability:validate:1.1</capability>\
              <capability>urn:ietf:params:netconf:capability:xpath:1.0</capability>\
-             <capability>urn:ietf:params:netconf:capability:with-provenance:1.0</capability>\
-             <capability>urn:ietf:params:netconf:capability:txid:1.0</capability>\
              <capability>urn:ietf:params:netconf:capability:notification:1.0</capability>\
              <capability>urn:ietf:params:netconf:capability:interleave:1.0</capability>\
-             <capability>urn:ietf:params:netconf:capability:yang-library:1.1?revision=2019-01-04&amp;content-id=o1-ylib-v04</capability>\
+             <capability>urn:ietf:params:netconf:capability:yang-library:1.1?revision=2019-01-04&amp;content-id=o1-ylib-v05</capability>\
              <capability>urn:ietf:params:xml:ns:yang:ietf-netconf-monitoring?module=ietf-netconf-monitoring&amp;revision=2010-10-04</capability>\
              <capability>urn:ietf:params:xml:ns:yang:ietf-netconf-notifications?module=ietf-netconf-notifications&amp;revision=2012-02-06</capability>\
              <capability>urn:ietf:params:xml:ns:yang:ietf-subscribed-notifications?module=ietf-subscribed-notifications&amp;revision=2019-09-09</capability>\
              <capability>urn:ietf:params:xml:ns:yang:ietf-yang-push?module=ietf-yang-push&amp;revision=2019-09-09</capability>\
              <capability>urn:ietf:params:xml:ns:yang:ietf-netconf-acm?module=ietf-netconf-acm&amp;revision=2018-02-14</capability>\
              <capability>urn:ietf:params:xml:ns:yang:ietf-netconf-nmda?module=ietf-netconf-nmda&amp;revision=2019-01-07</capability>\
-             <capability>urn:o-ran:sync:1.0?module=o-ran-sync&amp;revision=2024-07-15</capability>\
+             <capability>{CAP_WITH_PROVENANCE}</capability>\
+             <capability>{CAP_TXID}</capability>\
              <capability>urn:demo:o1:nrcelldu?module=demo-nrcelldu&amp;revision=2026-11-25</capability>\
-             <capability>urn:3gpp:sa5:_3gpp-nr-nrm-nrcelldu?module=_3gpp-nr-nrm-nrcelldu&amp;revision=2026-11-28</capability>\
-             <capability>urn:3gpp:sa5:_3gpp-nr-nrm-nrcellcu?module=_3gpp-nr-nrm-nrcellcu&amp;revision=2026-11-27</capability>\
-             <capability>urn:o1-6g-sandbox:ntn?module=o1-exp-ntn&amp;revision=2026-11-28</capability>\
-             <capability>urn:o1-6g-sandbox:isac?module=o1-exp-isac&amp;revision=2026-11-28</capability>\
+             <capability>urn:mgunjan:o1-netconfd-rs:nrcelldu?module=mgunjan-nrcelldu&amp;revision=2026-11-28</capability>\
+             <capability>urn:mgunjan:o1-netconfd-rs:nrcellcu?module=mgunjan-nrcellcu&amp;revision=2026-11-27</capability>\
+             <capability>urn:mgunjan:o1-netconfd-rs:sync-example:1.0?module=mgunjan-sync-example&amp;revision=2026-11-27</capability>\
+             <capability>urn:mgunjan:o1-netconfd-rs:provenance:1.0?module=mgunjan-provenance&amp;revision=2026-11-27</capability>\
            </capabilities>\
            <session-id>{session_id}</session-id>\
          </hello>"
@@ -444,7 +446,7 @@ pub async fn handle_rpc_full(
                 .unwrap_or_default();
             ok_outcome(format!(
                 "<rpc-reply xmlns=\"{NETCONF_BASE_NS}\" message-id=\"{msg_id}\"{tx_attr}>\
-                   <provenance-chain-status xmlns=\"urn:o1:provenance:1.0\">\
+                   <provenance-chain-status xmlns=\"{PROVENANCE_NS}\">\
                      <chain-valid>{}</chain-valid>\
                      <entries>{}</entries>\
                      <head-hash>{}</head-hash>\
@@ -570,8 +572,6 @@ fn parse_managed_kind(name: &str) -> Option<ManagedFunctionKind> {
         "NRCellCU" => Some(ManagedFunctionKind::NRCellCU),
         "GNBCUCPFunction" => Some(ManagedFunctionKind::GNBCUCPFunction),
         "GNBCUUPFunction" => Some(ManagedFunctionKind::GNBCUUPFunction),
-        "NTNFunction" => Some(ManagedFunctionKind::NTNFunction),
-        "ISACFunction" => Some(ManagedFunctionKind::ISACFunction),
         _ => None,
     }
 }
@@ -738,59 +738,9 @@ fn parse_rpc(xml: &str) -> ParsedRpc {
                             ed.edit.administrative_state = Some(val);
                         }
                     }
-                    Some("gpuAcceleratorProfile") => {
+                    Some("rrmPolicyId") | Some("aiRrmPolicyId") => {
                         if let Some(ref mut ed) = current_edit {
-                            ed.edit.gpu_accelerator_profile = Some(val);
-                        }
-                    }
-                    Some("aiRrmPolicyId") => {
-                        if let Some(ref mut ed) = current_edit {
-                            ed.edit.ai_rrm_policy_id = Some(val);
-                        }
-                    }
-                    Some("orbitType") => {
-                        if let Some(ref mut ed) = current_edit {
-                            ed.edit.orbit_type = Some(val);
-                        }
-                    }
-                    Some("payloadMode") => {
-                        if let Some(ref mut ed) = current_edit {
-                            ed.edit.payload_mode = Some(val);
-                        }
-                    }
-                    Some("beamFootprintMode") => {
-                        if let Some(ref mut ed) = current_edit {
-                            ed.edit.beam_footprint_mode = Some(val);
-                        }
-                    }
-                    Some("ephemerisEpoch") => {
-                        if let Some(ref mut ed) = current_edit {
-                            ed.edit.ephemeris_epoch = Some(val);
-                        }
-                    }
-                    Some("kOffsetMs") => {
-                        if let Some(ref mut ed) = current_edit {
-                            ed.edit.k_offset_ms = val.parse::<u32>().ok();
-                        }
-                    }
-                    Some("sensingMode") => {
-                        if let Some(ref mut ed) = current_edit {
-                            ed.edit.sensing_mode = Some(val);
-                        }
-                    }
-                    Some("sensingWaveform") => {
-                        if let Some(ref mut ed) = current_edit {
-                            ed.edit.sensing_waveform = Some(val);
-                        }
-                    }
-                    Some("sensingPrbBudgetPct") => {
-                        if let Some(ref mut ed) = current_edit {
-                            ed.edit.sensing_prb_budget_pct = val.parse::<u32>().ok();
-                        }
-                    }
-                    Some("privacyMaskId") => {
-                        if let Some(ref mut ed) = current_edit {
-                            ed.edit.privacy_mask_id = Some(val);
+                            ed.edit.rrm_policy_id = Some(val);
                         }
                     }
                     Some("datastore") => out.datastore = Some(val),
@@ -1058,8 +1008,8 @@ mod tests {
         let sid_smo = engine.allocate_session_id().await.unwrap();
         let sid_ops2 = engine.allocate_session_id().await.unwrap();
 
-        assert!(build_server_hello(sid_smo).contains("urn:ietf:params:netconf:capability:with-provenance:1.0"));
-        assert!(build_server_hello(sid_smo).contains("urn:ietf:params:netconf:capability:txid:1.0"));
+        assert!(build_server_hello(sid_smo).contains(CAP_WITH_PROVENANCE));
+        assert!(build_server_hello(sid_smo).contains(CAP_TXID));
 
         let edit_h1 = format!(
             "<rpc xmlns=\"{NETCONF_BASE_NS}\" message-id=\"401\" tx-id=\"tx-h1-edit\" traceparent=\"00-11111111111111111111111111111111-2222222222222222-01\">\
@@ -1096,7 +1046,7 @@ mod tests {
              </rpc>"
         );
         let res_h1 = handle_rpc(&prov_get, &engine, "smo", sid_smo, None).await;
-        assert!(res_h1.reply_xml.contains("xmlns:o1p=\"urn:o1:provenance:1.0\""));
+        assert!(res_h1.reply_xml.contains(&format!("xmlns:o1p=\"{PROVENANCE_NS}\"")));
         assert!(res_h1.reply_xml.contains("o1p:owner=\"smo\""));
         assert!(res_h1.reply_xml.contains(&format!("o1p:session-id=\"{sid_smo}\"")));
         assert!(res_h1.reply_xml.contains("o1p:tx-id=\"tx-h1-commit\""));
@@ -1133,20 +1083,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rpc_ocu_nrm_gpu_airan_profile_and_writer_origin_roundtrip() {
+    async fn rpc_ocu_nrm_policy_and_writer_origin_roundtrip() {
         let dir = tempdir().unwrap();
         let engine = DatastoreEngine::open(dir.path().join("state.json"), false).unwrap();
         let sid_smo = engine.allocate_session_id().await.unwrap();
 
-        assert!(build_server_hello(sid_smo).contains("urn:3gpp:sa5:_3gpp-nr-nrm-nrcellcu"));
+        assert!(build_server_hello(sid_smo).contains("urn:mgunjan:o1-netconfd-rs:nrcellcu"));
 
         let edit_cu = format!(
-            "<rpc xmlns=\"{NETCONF_BASE_NS}\" message-id=\"501\" tx-id=\"tx-cu-gpu\" writer-origin=\"e2-xapp\">\
+            "<rpc xmlns=\"{NETCONF_BASE_NS}\" message-id=\"501\" tx-id=\"tx-cu-rrm\" writer-origin=\"e2-xapp\">\
                <edit-config><target><running/></target><config>\
-                 <ManagedElement xmlns=\"urn:3gpp:sa5:_3gpp-nr-nrm-nrcellcu\">\
-                   <GNBCUCPFunction><id>cucp-1</id><attributes><administrativeState>UNLOCKED</administrativeState><aiRrmPolicyId>rrm-handover-v1</aiRrmPolicyId></attributes></GNBCUCPFunction>\
-                   <GNBCUUPFunction><id>cuup-1</id><attributes><administrativeState>UNLOCKED</administrativeState><gpuAcceleratorProfile>DOCA_DPU</gpuAcceleratorProfile></attributes></GNBCUUPFunction>\
-                   <NRCellCU><id>cu-cell-1</id><attributes><administrativeState>UNLOCKED</administrativeState><gpuAcceleratorProfile>AERIAL_CUDA</gpuAcceleratorProfile><aiRrmPolicyId>slice-qos-gpu</aiRrmPolicyId></attributes></NRCellCU>\
+                 <ManagedElement xmlns=\"urn:mgunjan:o1-netconfd-rs:nrcellcu\">\
+                   <GNBCUCPFunction><id>cucp-1</id><attributes><administrativeState>UNLOCKED</administrativeState><rrmPolicyId>rrm-handover-v1</rrmPolicyId></attributes></GNBCUCPFunction>\
+                   <GNBCUUPFunction><id>cuup-1</id><attributes><administrativeState>UNLOCKED</administrativeState><rrmPolicyId>rrm-up-v1</rrmPolicyId></attributes></GNBCUUPFunction>\
+                   <NRCellCU><id>cu-cell-1</id><attributes><administrativeState>UNLOCKED</administrativeState><rrmPolicyId>slice-qos-v1</rrmPolicyId></attributes></NRCellCU>\
                  </ManagedElement>\
                </config></edit-config>\
              </rpc>"
@@ -1163,15 +1113,14 @@ mod tests {
         assert!(read_res.reply_xml.contains("<GNBCUCPFunction><id>cucp-1</id>"));
         assert!(read_res.reply_xml.contains("<GNBCUUPFunction><id>cuup-1</id>"));
         assert!(read_res.reply_xml.contains("<NRCellCU><id>cu-cell-1</id>"));
-        assert!(read_res.reply_xml.contains("AERIAL_CUDA"));
-        assert!(read_res.reply_xml.contains("DOCA_DPU"));
+        assert!(read_res.reply_xml.contains("slice-qos-v1"));
         assert!(read_res.reply_xml.contains("o1p:writer-origin=\"e2-xapp\""));
-        assert!(read_res.reply_xml.contains("o1p:tx-id=\"tx-cu-gpu\""));
+        assert!(read_res.reply_xml.contains("o1p:tx-id=\"tx-cu-rrm\""));
 
         let bad_origin = format!(
             "<rpc xmlns=\"{NETCONF_BASE_NS}\" message-id=\"503\" writer-origin=\"unknown-loop\">\
                <edit-config><target><running/></target><config>\
-                 <ManagedElement xmlns=\"urn:3gpp:sa5:_3gpp-nr-nrm-nrcellcu\">\
+                 <ManagedElement xmlns=\"urn:mgunjan:o1-netconfd-rs:nrcellcu\">\
                    <NRCellCU><id>cu-cell-1</id><attributes><administrativeState>LOCKED</administrativeState></attributes></NRCellCU>\
                  </ManagedElement>\
                </config></edit-config>\

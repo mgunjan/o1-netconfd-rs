@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Reference zero-dependency Python southbound subscriber for `o1-netconfd-rs --southbound-sock`.
 
-Connects C++/Python RAN stacks (`OCUDU`, `srsRAN`, `OpenAirInterface`, `Sionna`, `nextgsim`)
-to `o1-netconfd-rs` via a memory-safe two-phase (`validate -> apply -> abort`) Unix-domain socket
-without `sysrepo` or POSIX `/dev/shm` shared-memory locks.
+Connects C++/Python RAN stacks (`OCUDU`, `srsRAN`, `OpenAirInterface`, `nextgsim`)
+to `o1-netconfd-rs` via a two-phase (`validate -> apply -> abort`) Unix-domain socket.
 
 Usage:
     python3 examples/ocudu_southbound_agent.py /tmp/ocudu_radio.sock
@@ -20,12 +19,10 @@ def handle_message(msg: dict) -> dict:
     if phase == "validate":
         req = msg.get("request", {})
         for ch in req.get("changes", []):
-            # Example guardrail: cap 6G ISAC radar sensing budget at <= 50% of PRBs
-            prb_pct = ch.get("sensing_prb_budget_pct")
-            if prb_pct is not None and int(prb_pct) > 50:
+            if ch.get("rrm_policy_id") == "REJECT_POLICY":
                 return {
                     "ok": False,
-                    "error": f"ISAC sensingPrbBudgetPct={prb_pct}% exceeds 50% comm SLA guardrail",
+                    "error": "Southbound radio rejected rrmPolicyId=REJECT_POLICY",
                     "operational": [],
                 }
         return {"ok": True, "operational": []}

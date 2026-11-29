@@ -1,8 +1,6 @@
 # o1-netconfd-rs
 
-**Embeddable, single-binary Rust O-RAN O1 / M-Plane NETCONF, YANG-Push, NMDA & VES reference server + multi-node 6G testbed simulator** — spanning **Terrestrial O-RAN**, **GPU AI-RAN (`O-CU`/`O-DU`)**, and **6G Release-20/21 Research Sandboxes for Regenerative NTN & ISAC**.
-
-![o1-netconfd-rs Single-Process 6G Fleet Testbed & Mission-Control Visualizer](docs/fig_6g_fleet_visualizer.jpg)
+**Embeddable, single-binary Rust O-RAN O1 / M-Plane NETCONF, YANG-Push, NMDA & VES reference server** — built to evaluate post-reconnect write attribution, confirmed-commit recovery, and session-bound notification replay across concurrent RAN writers and server restarts.
 
 ---
 
@@ -11,24 +9,17 @@
 | Capability | `netopeer2` + `sysrepo` (C) | `Clixon` (C) | **`o1-netconfd-rs` (Rust Reference)** |
 | :--- | :--- | :--- | :--- |
 | **External C libraries required** | 4 (`libyang`, `sysrepo`, `libssh`, `libnetconf2`) | 2 (`cligen`, `clixon`) | **0** (`cargo add o1-netconfd-rs`) |
-| **POSIX `/dev/shm` IPC in K8s GPU pods** | Yes (`/dev/shm/sr_*` locks) | No | **Zero `/dev/shm`** (ACID `redb` + Unix socket) |
-| **Multi-node simulator mode** | Separate OS container per node | Separate daemon per node | **Built-in `--fleet <N>` + `--dashboard` in 1 process** |
+| **Persistence & southbound IPC** | `sysrepo` datastore + plugins | XML datastore + C plugins | **ACID `redb` store + Unix-socket JSON bus** |
 | **RFC 6241 Confirmed Commit across Restart** | Accepts stale `persist-id` (`T3a`/`T3c`) | Accepts unissued `persist-id` (`T2`/`T5`) | **Algebraic state machine (`7/7` exact in `T1–T6`)** |
-| **Causal Write Provenance (`Q2` for AI Agents)** | Optional RFC 6470 only | None | **Per-leaf RFC 7952 `o1p:*` + `tx-id` + W3C `traceparent` + SHA-256 WAL** |
+| **Causal Write Provenance (`Q2`)** | Optional RFC 6470 (`session-id=0` on server rollback) | None | **RFC 6470 `<server/>` + RFC 5277 replay + per-leaf RFC 7952 `o1p:*` + SHA-256 WAL** |
 | **RFC 8639 / 8641 YANG-Push + 3GPP VES 7.x** | Plugin required | No | **Built in (`on-change`, `periodic`, `notifyMOIChanges`)** |
-| **O-RAN WG11 mTLS 1.3 + Call Home + SPIFFE NACM** | External TLS wrapper | Partial | **Built in (`rustls` TLS 1.3 + `RFC 8071` + `spiffe://` NACM)** |
+| **RFC 7589 mTLS 1.3 + RFC 8071 Call Home + NACM** | External TLS wrapper | Partial | **Built in (`rustls` TLS 1.3 + Call Home + `spiffe://` NACM)** |
 
 ---
 
-## 30-Second Quickstart
+## Quickstart
 
-### 1. Embed in Your Rust Application (12 Lines)
-
-```toml
-[dependencies]
-o1-netconfd-rs = "0.5"
-tokio = { version = "1", features = ["full"] }
-```
+### 1. Embed in Rust (`O1ServerBuilder`)
 
 ```rust
 use o1_netconfd_rs::O1ServerBuilder;
@@ -45,45 +36,39 @@ async fn main() -> anyhow::Result<()> {
 }
 ```
 
-### 2. Launch a 36-Node 6G Multi-Writer Testbed + Live Mission-Control Visualizer
-
-```bash
-cargo run --release -- --fleet 36 --dashboard 127.0.0.1:8090 --listen 127.0.0.1:18900
-```
-
-Open **`http://127.0.0.1:8090`** to inspect live OS resident memory (`RSS`), per-node `redb` SHA-256 WAL chains, and interactive multi-writer scenarios:
-1. **Paired `H1` vs. `H2` Multi-Writer Contention** (shows why `get-config` read-back takes wrong credit while `o1p:*` + RFC 6470 isolate the writer).
-2. **6G Regenerative LEO NTN Pass (`urn:o1-6g-sandbox:ntn`):** Ground SMO vs. onboard eclipse power autonomy (`sat-obc`) across `LOS_BLACKOUT` / `AOS_CONNECTED` handovers.
-3. **6G ISAC Sensing + Comm (`urn:o1-6g-sandbox:isac`):** Comm SLA controller vs. radar target tracker (`isac-sensing`) sharing PRB guardrails.
-4. **`T4` Southbound Radio Fault (`Q3` NMDA):** `<running>` reports `UNLOCKED`, while `<get-data>` on `ds:operational` exposes `DISABLED / FAILED`.
-
-### 3. Connect C++ / Python RAN Stacks (`OCUDU`, `srsRAN`, `OAI`, `Sionna`) via Unix-Socket Sidecar
+### 2. Connect External C++ / Python Radio Stacks via Unix-Socket Sidecar
 
 ```bash
 python3 examples/ocudu_southbound_agent.py /tmp/ocudu_radio.sock
 cargo run --release -- --listen 127.0.0.1:8831 --southbound-sock /tmp/ocudu_radio.sock
 ```
 
+### 3. Multi-Node Fleet Simulator & Loopback SSH2 Wire Inspector
+
+```bash
+cargo run --release -- --fleet 12 --dashboard 127.0.0.1:8090 --listen 127.0.0.1:18900
+```
+
+Every scenario button in `--dashboard` opens real loopback SSH2 NETCONF client connections (`russh::client`) to the target node's TCP port and evaluates both plain `<get-config>` read-back (`M1`/`S1`) and `<create-subscription>` replay + NMDA `<get-data>` (`M4b`/`Q3`) over the wire.
+
 ---
 
-## Standards Scope & Prototype Boundaries
+## Namespace Hygiene & Prototype Scope
 
-To keep claims transparent for 3GPP, O-RAN, and IETF reviewers:
-
-1. **Normative vs. Candidate 6G Sandbox Namespaces:**
-   - O-DU and O-CU NRM profiles (`demo-nrcelldu`, `_3gpp-nr-nrm-nrcelldu`, `_3gpp-nr-nrm-nrcellcu`) model simplified subsets of 3GPP `TS 28.541` attributes (`administrativeState`, plus prototype GPU policy leaves).
-   - Regenerative NTN (`o1-exp-ntn`, `urn:o1-6g-sandbox:ntn`) and 6G ISAC (`o1-exp-isac`, `urn:o1-6g-sandbox:isac`) intentionally use **`urn:o1-6g-sandbox:*`** namespaces—they are **forward-looking Release-20/21 research sandboxes** (motivated by 3GPP `TR 32.801-01` and `TR 22.837`), **not** published 3GPP SA5 YANG modules.
+1. **Author-Namespaced Extensions & Schemas (`urn:mgunjan:o1-netconfd-rs:*`):**
+   - Standard `urn:ietf:params:*` URNs are advertised **only** for published IETF RFCs (`RFC 6241`, `6022`, `6470`, `5277`, `8341`, `8525`, `8526`, `8639`, `8641`).
+   - All custom capabilities (`urn:mgunjan:o1-netconfd-rs:capability:with-provenance:1.0`, `urn:mgunjan:o1-netconfd-rs:capability:txid:1.0`), RFC 7952 provenance annotations (`urn:mgunjan:o1-netconfd-rs:provenance:1.0`), and simplified O-DU/O-CU/sync test models (`mgunjan-nrcelldu`, `mgunjan-nrcellcu`, `mgunjan-sync-example`, plus benchmark fixture `urn:demo:o1:nrcelldu`) live in author-owned namespaces so they are never confused with normative 3GPP SA5, O-RAN, or IANA-registered IETF modules.
 2. **Subset YANG 1.1 Validation (`src/yang.rs`):**
-   - Validates module namespaces, `container`/`list`/`leaf` hierarchy, mandatory `key` leaves, primitive/enumeration types, and `config false` state-write rejection on self-contained `.yang` files. Full `forge.3gpp.org` `TS 28.541` `import` / `grouping` / `augment` / `must` / `leafref` compilation is tracked on the open roadmap.
-3. **Process-Restart Persistence Guarantee:**
-   - Mutations commit `state.json.tmp` (`fsync`) and a single ACID `redb` transaction (`state_meta` + SHA-256 `audit_wal`) **before** swapping in-memory `running` state or emitting live `RFC 6470` / `YANG-Push` / `VES` notifications. Tests verify server-process restarts (`SIGKILL`), injected snapshot/`redb` failures, and L4 TCP drops on a healthy filesystem (host power-loss media faults and hardware TPM/DPU WAL signing `#26` are outside current scope).
+   - Validates module namespaces, `container`/`list`/`leaf` hierarchy, mandatory `key` leaves, primitive/enumeration types, and `config false` state-write rejection on self-contained `.yang` files. Full `TS 28.541` `import` / `grouping` / `augment` / `must` / `leafref` compilation is outside current prototype scope.
+3. **Process-Restart Persistence Boundary:**
+   - Mutations commit `state.json.tmp` (`fsync`) and a single ACID `redb` transaction (`state_meta` + SHA-256 `audit_wal`) **before** swapping in-memory `running` state or emitting live `RFC 6470` / `YANG-Push` / `VES` notifications. Tests verify server-process restarts (`SIGKILL`), injected snapshot/`redb` failures, and L4 TCP drops on a healthy filesystem.
 
 ## Build & Verify
 
 ```bash
 cargo test --locked
 cargo test --features yang-rs --locked
-cargo run --example fleet_6g_ntn_isac
+cargo run --example fleet_o1_multi_cell
 cargo build --release --locked
 ```
 

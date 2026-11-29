@@ -67,28 +67,20 @@ const EMBEDDED_MODULES: &[(&str, &str)] = &[
         include_str!("../yang/demo-nrcelldu@2026-11-25.yang"),
     ),
     (
-        "_3gpp-nr-nrm-nrcelldu@2026-11-28.yang",
-        include_str!("../yang/_3gpp-nr-nrm-nrcelldu@2026-11-28.yang"),
+        "mgunjan-nrcelldu@2026-11-28.yang",
+        include_str!("../yang/mgunjan-nrcelldu@2026-11-28.yang"),
     ),
     (
-        "_3gpp-nr-nrm-nrcellcu@2026-11-27.yang",
-        include_str!("../yang/_3gpp-nr-nrm-nrcellcu@2026-11-27.yang"),
+        "mgunjan-nrcellcu@2026-11-27.yang",
+        include_str!("../yang/mgunjan-nrcellcu@2026-11-27.yang"),
     ),
     (
-        "o1-exp-ntn@2026-11-28.yang",
-        include_str!("../yang/o1-exp-ntn@2026-11-28.yang"),
+        "mgunjan-sync-example@2026-11-27.yang",
+        include_str!("../yang/mgunjan-sync-example@2026-11-27.yang"),
     ),
     (
-        "o1-exp-isac@2026-11-28.yang",
-        include_str!("../yang/o1-exp-isac@2026-11-28.yang"),
-    ),
-    (
-        "o-ran-sync@2024-07-15.yang",
-        include_str!("../yang/o-ran-sync@2024-07-15.yang"),
-    ),
-    (
-        "o1-provenance@2026-11-27.yang",
-        include_str!("../yang/o1-provenance@2026-11-27.yang"),
+        "mgunjan-provenance@2026-11-27.yang",
+        include_str!("../yang/mgunjan-provenance@2026-11-27.yang"),
     ),
     (
         "ietf-yang-library@2019-01-04.yang",
@@ -1158,21 +1150,21 @@ mod tests {
         assert!(reg.content_id().starts_with("o1-ylib-"));
 
         let ylib = reg.render_yang_library_xml();
-        assert!(ylib.contains("<name>_3gpp-nr-nrm-nrcellcu</name>"));
-        assert!(ylib.contains("<name>o-ran-sync</name>"));
+        assert!(ylib.contains("<name>mgunjan-nrcellcu</name>"));
+        assert!(ylib.contains("<name>mgunjan-sync-example</name>"));
         assert!(ylib.contains("<datastore><name>ds:operational</name>"));
 
         let schema_xml = reg
-            .get_schema("_3gpp-nr-nrm-nrcellcu", Some("2026-11-27"), Some("yang"))
+            .get_schema("mgunjan-nrcellcu", Some("2026-11-27"), Some("yang"))
             .unwrap();
         assert!(schema_xml.contains("yang-version 1.1;"));
         assert!(schema_xml.contains("list NRCellCU"));
 
-        // Valid O-DU + O-CU + O-RAN WG4 M-Plane config passes validation
+        // Valid O-DU + author sync example config passes validation
         let valid_cfg = "<managed-element xmlns=\"urn:demo:o1:nrcelldu\">\
                            <NRCellDU><id>cell-1</id><attributes><administrativeState>UNLOCKED</administrativeState></attributes></NRCellDU>\
                          </managed-element>\
-                         <sync xmlns=\"urn:o-ran:sync:1.0\"><ptp-config><domain-number>24</domain-number><ptp-profile>G_8275_1</ptp-profile></ptp-config></sync>";
+                         <sync xmlns=\"urn:mgunjan:o1-netconfd-rs:sync-example:1.0\"><ptp-config><domain-number>24</domain-number><ptp-profile>G_8275_1</ptp-profile></ptp-config></sync>";
         assert!(reg.validate_xml_payload(valid_cfg, false).is_ok());
 
         // Invalid enum value is rejected

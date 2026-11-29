@@ -5,7 +5,7 @@ use clap::Parser;
 use o1_netconfd_rs::dashboard::{spawn_fleet_dashboard, DashboardState};
 use o1_netconfd_rs::datastore::{self, DatastoreEngine, PersistedStore};
 use o1_netconfd_rs::nacm::NacmConfig;
-use o1_netconfd_rs::sdk::spawn_6g_fleet;
+use o1_netconfd_rs::sdk::spawn_o1_fleet;
 use o1_netconfd_rs::southbound::UnixSocketSouthboundBus;
 use o1_netconfd_rs::{ssh, tls};
 use std::collections::HashMap;
@@ -79,7 +79,7 @@ struct Cli {
     #[arg(long)]
     southbound_sock: Option<PathBuf>,
 
-    /// Multi-node 6G Fleet Simulator mode: spawn N isolated O1 nodes (AI-RAN + LEO NTN + 6G ISAC) in one process
+    /// Multi-node O1 Fleet Simulator mode: spawn N isolated O1 nodes (O-DU + O-CU) in one process
     #[arg(long)]
     fleet: Option<usize>,
 
@@ -87,7 +87,7 @@ struct Cli {
     #[arg(long)]
     fleet_manifest: Option<PathBuf>,
 
-    /// Optional HTTP Mission-Control Visualizer address for `--fleet` (e.g. 127.0.0.1:8090) (#20)
+    /// Optional HTTP Wire-NETCONF Fleet Inspector address for `--fleet` (e.g. 127.0.0.1:8090) (#20)
     #[arg(long)]
     dashboard: Option<String>,
 }
@@ -141,20 +141,25 @@ async fn main() -> Result<()> {
             .state_file
             .parent()
             .unwrap_or_else(|| std::path::Path::new("/tmp/o1-fleet"));
-        let fleet = spawn_6g_fleet(root_dir, host, base_port, fleet_count, user_map).await?;
+        let fleet = spawn_o1_fleet(root_dir, host, base_port, fleet_count, user_map.clone()).await?;
         if let Some(ref mf) = cli.fleet_manifest {
             fs::write(mf, serde_json::to_vec_pretty(&fleet.nodes)?)?;
         }
         if let Some(ref dash_addr) = cli.dashboard {
-            let dash_state = DashboardState::new(fleet.nodes.clone(), fleet.engines().to_vec());
+            let dash_state = DashboardState::new(
+                fleet.nodes.clone(),
+                fleet.engines().to_vec(),
+                fleet.radios().to_vec(),
+                &user_map,
+            );
             let (bound_dash, _jh) = spawn_fleet_dashboard(dash_addr, dash_state).await?;
-            println!("6G Fleet Mission-Control Visualizer -> http://{bound_dash}");
-            tracing::info!(url = %format!("http://{bound_dash}"), "6G Fleet Visualizer live");
+            println!("O1 Fleet Wire Inspector -> http://{bound_dash}");
+            tracing::info!(url = %format!("http://{bound_dash}"), "O1 Fleet Wire Inspector live");
         }
         tracing::info!(
             nodes = fleet.nodes.len(),
             first = ?fleet.nodes.first().map(|n| n.ssh_addr),
-            "6G Fleet Simulator (AI-RAN + LEO NTN + ISAC) running"
+            "O1 Fleet Simulator running"
         );
         tokio::signal::ctrl_c().await?;
         return Ok(());

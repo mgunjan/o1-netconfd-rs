@@ -1,10 +1,12 @@
-module o1-provenance {
+module mgunjan-provenance {
   yang-version 1.1;
-  namespace "urn:o1:provenance:1.0";
+  namespace "urn:mgunjan:o1-netconfd-rs:provenance:1.0";
   prefix o1p;
 
   revision 2026-11-27 {
-    description "RFC 7952 causal write provenance metadata annotations for O-RAN O1 and AI-RAN.";
+    description
+      "Author-namespaced RFC 7952 causal write provenance metadata annotations
+       and hash-chained audit verification status for o1-netconfd-rs.";
   }
 
   container provenance-chain-status {

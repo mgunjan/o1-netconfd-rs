@@ -4,7 +4,10 @@ module demo-nrcelldu {
   prefix demo-nrcelldu;
 
   revision 2026-11-25 {
-    description "3GPP TS 28.541 O-DU NRCellDU NRM profile with GPU AI-RAN & NMDA operational state.";
+    description
+      "Author benchmark fixture modeling simplified O-DU NRCellDU configuration
+       and NMDA operational state for post-reconnect attribution experiments.
+       Not a normative 3GPP SA5 module.";
   }
 
   container managed-element {
@@ -21,14 +24,7 @@ module demo-nrcelldu {
             enum SHUTTINGDOWN;
           }
         }
-        leaf gpuAcceleratorProfile {
-          type enumeration {
-            enum NONE;
-            enum AERIAL_CUDA;
-            enum DOCA_DPU;
-          }
-        }
-        leaf aiRrmPolicyId {
+        leaf rrmPolicyId {
           type string;
         }
         leaf operationalState {

@@ -15,11 +15,9 @@ use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex};
 
 pub const DEMO_NS: &str = "urn:demo:o1:nrcelldu";
-pub const ODU_3GPP_NS: &str = "urn:3gpp:sa5:_3gpp-nr-nrm-nrcelldu";
-pub const OCU_NRM_NS: &str = "urn:3gpp:sa5:_3gpp-nr-nrm-nrcellcu";
-pub const NTN_NRM_NS: &str = "urn:o1-6g-sandbox:ntn";
-pub const ISAC_NRM_NS: &str = "urn:o1-6g-sandbox:isac";
-pub const PROVENANCE_NS: &str = "urn:o1:provenance:1.0";
+pub const ODU_EXT_NS: &str = "urn:mgunjan:o1-netconfd-rs:nrcelldu";
+pub const OCU_NRM_NS: &str = "urn:mgunjan:o1-netconfd-rs:nrcellcu";
+pub const PROVENANCE_NS: &str = "urn:mgunjan:o1-netconfd-rs:provenance:1.0";
 pub const NOTIF_WRAP_NS: &str = "urn:ietf:params:xml:ns:netconf:notification:1.0";
 pub const REPLAY_MOD_NS: &str = "urn:ietf:params:xml:ns:netmod:notification";
 pub const RFC6470_NS: &str = "urn:ietf:params:xml:ns:yang:ietf-netconf-notifications";
@@ -113,7 +111,7 @@ pub enum ChangedBy {
     },
 }
 
-/// Origin loop that authored a configuration transition across O-RAN, AI-RAN, NTN, and ISAC timescales.
+/// Origin control loop that authored a configuration transition on shared RAN cells.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum WriterOrigin {
@@ -121,10 +119,8 @@ pub enum WriterOrigin {
     O1Client,
     ServerRollback,
     E2Xapp,
-    GpuDapp,
-    SatObcAutonomy,
-    FeederHandover,
-    IsacSensingLoop,
+    RanController,
+    PlatformController,
 }
 
 impl WriterOrigin {
@@ -133,10 +129,8 @@ impl WriterOrigin {
             Self::O1Client => "o1-client",
             Self::ServerRollback => "server-rollback",
             Self::E2Xapp => "e2-xapp",
-            Self::GpuDapp => "gpu-dapp",
-            Self::SatObcAutonomy => "sat-obc",
-            Self::FeederHandover => "feeder-handover",
-            Self::IsacSensingLoop => "isac-sensing",
+            Self::RanController => "ran-controller",
+            Self::PlatformController => "platform-controller",
         }
     }
 
@@ -145,24 +139,22 @@ impl WriterOrigin {
             "o1-client" | "o1_client" | "o1" => Some(Self::O1Client),
             "server-rollback" | "server_rollback" | "server" => Some(Self::ServerRollback),
             "e2-xapp" | "e2_xapp" | "e2" => Some(Self::E2Xapp),
-            "gpu-dapp" | "gpu_dapp" | "dapp" => Some(Self::GpuDapp),
-            "sat-obc" | "sat_obc" | "obc" => Some(Self::SatObcAutonomy),
-            "feeder-handover" | "feeder_handover" | "ntn-handover" => Some(Self::FeederHandover),
-            "isac-sensing" | "isac_sensing" | "isac" => Some(Self::IsacSensingLoop),
+            "ran-controller" | "ran_controller" | "son" => Some(Self::RanController),
+            "platform-controller" | "platform_controller" | "platform" => {
+                Some(Self::PlatformController)
+            }
             _ => None,
         }
     }
 }
 
-/// Supported 3GPP TS 28.541 / Rel-20 6G NRM managed functions (`O-DU`, `O-CU`, `NTN`, `ISAC`).
+/// Supported O-DU and O-CU managed cell functions (`GNBCUCPFunction`, `GNBCUUPFunction`, `NRCellCU`, `NRCellDU`).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ManagedFunctionKind {
     GNBCUCPFunction,
     GNBCUUPFunction,
     NRCellCU,
     NRCellDU,
-    NTNFunction,
-    ISACFunction,
 }
 
 impl ManagedFunctionKind {
@@ -172,69 +164,41 @@ impl ManagedFunctionKind {
             Self::GNBCUUPFunction => "GNBCUUPFunction",
             Self::NRCellCU => "NRCellCU",
             Self::NRCellDU => "NRCellDU",
-            Self::NTNFunction => "NTNFunction",
-            Self::ISACFunction => "ISACFunction",
         }
     }
 
     pub fn module_prefix(&self) -> &'static str {
         match self {
             Self::NRCellDU => "/demo-nrcelldu:managed-element",
-            Self::NTNFunction => "/o1-exp-ntn:ManagedElement",
-            Self::ISACFunction => "/o1-exp-isac:ManagedElement",
-            _ => "/_3gpp-nr-nrm-nrcellcu:ManagedElement",
+            _ => "/mgunjan-nrcellcu:ManagedElement",
         }
     }
 
     pub fn yang_module_name(&self) -> &'static str {
         match self {
             Self::NRCellDU => "demo-nrcelldu",
-            Self::NTNFunction => "o1-exp-ntn",
-            Self::ISACFunction => "o1-exp-isac",
-            _ => "_3gpp-nr-nrm-nrcellcu",
+            _ => "mgunjan-nrcellcu",
         }
     }
 
     pub fn xml_namespace(&self) -> &'static str {
         match self {
             Self::NRCellDU => DEMO_NS,
-            Self::NTNFunction => NTN_NRM_NS,
-            Self::ISACFunction => ISAC_NRM_NS,
             _ => OCU_NRM_NS,
         }
     }
 }
 
-/// Optional GPU AI-RAN, 6G Regenerative NTN, and 6G ISAC attributes on managed functions.
+/// Managed configuration attributes on O-DU and O-CU functions.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ManagedAttributes {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub administrative_state: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gpu_accelerator_profile: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ai_rrm_policy_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub orbit_type: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub payload_mode: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub beam_footprint_mode: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ephemeris_epoch: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub k_offset_ms: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sensing_mode: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sensing_waveform: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sensing_prb_budget_pct: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub privacy_mask_id: Option<String>,
+    pub rrm_policy_id: Option<String>,
 }
 
-/// Persisted managed function record (`GNBCUCPFunction`, `GNBCUUPFunction`, `NRCellCU`, `NTNFunction`, `ISACFunction`).
+/// Persisted managed function record (`GNBCUCPFunction`, `GNBCUUPFunction`, `NRCellCU`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CuObjectRecord {
     pub kind: ManagedFunctionKind,
@@ -252,7 +216,7 @@ pub struct GenericXmlRecord {
     pub provenance: LeafProvenance,
 }
 
-/// Parsed edit payload targeting an O-DU, O-CU, NTN, or ISAC managed function.
+/// Parsed edit payload targeting an O-DU or O-CU managed function.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ObjectEdit {
     pub kind: ManagedFunctionKind,
@@ -260,27 +224,7 @@ pub struct ObjectEdit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub administrative_state: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gpu_accelerator_profile: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ai_rrm_policy_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub orbit_type: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub payload_mode: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub beam_footprint_mode: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ephemeris_epoch: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub k_offset_ms: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sensing_mode: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sensing_waveform: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sensing_prb_budget_pct: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub privacy_mask_id: Option<String>,
+    pub rrm_policy_id: Option<String>,
 }
 
 impl Default for ObjectEdit {
@@ -295,17 +239,7 @@ impl ObjectEdit {
             kind,
             id: id.into(),
             administrative_state: None,
-            gpu_accelerator_profile: None,
-            ai_rrm_policy_id: None,
-            orbit_type: None,
-            payload_mode: None,
-            beam_footprint_mode: None,
-            ephemeris_epoch: None,
-            k_offset_ms: None,
-            sensing_mode: None,
-            sensing_waveform: None,
-            sensing_prb_budget_pct: None,
-            privacy_mask_id: None,
+            rrm_policy_id: None,
         }
     }
 }
@@ -1216,6 +1150,7 @@ impl DatastoreEngine {
                     true,
                 );
                 self.commit_staged(&mut guard, staged, prev_len)?;
+                guard.operational_overrides.clear();
             }
         }
         Ok(())
@@ -1269,6 +1204,7 @@ impl DatastoreEngine {
                     true,
                 );
                 self.commit_staged(&mut guard, staged, prev_len)?;
+                guard.operational_overrides.clear();
             }
         }
         Ok(())
@@ -1952,6 +1888,7 @@ impl DatastoreEngine {
         );
         self.commit_staged(&mut guard, staged, prev_len)
             .map_err(|e| NetconfError::operation_failed(e.to_string()))?;
+        guard.operational_overrides.clear();
         Ok(())
     }
 
@@ -2225,18 +2162,7 @@ fn leaf_prov_key(kind: ManagedFunctionKind, id: &str, attr: &str) -> String {
 }
 
 fn has_any_edit_leaf(edit: &ObjectEdit) -> bool {
-    edit.administrative_state.is_some()
-        || edit.gpu_accelerator_profile.is_some()
-        || edit.ai_rrm_policy_id.is_some()
-        || edit.orbit_type.is_some()
-        || edit.payload_mode.is_some()
-        || edit.beam_footprint_mode.is_some()
-        || edit.ephemeris_epoch.is_some()
-        || edit.k_offset_ms.is_some()
-        || edit.sensing_mode.is_some()
-        || edit.sensing_waveform.is_some()
-        || edit.sensing_prb_budget_pct.is_some()
-        || edit.privacy_mask_id.is_some()
+    edit.administrative_state.is_some() || edit.rrm_policy_id.is_some()
 }
 
 fn validate_object_edit(edit: &ObjectEdit) -> Result<(), NetconfError> {
@@ -2255,55 +2181,9 @@ fn validate_object_edit(edit: &ObjectEdit) -> Result<(), NetconfError> {
             )));
         }
     }
-    if let Some(ref gpu_profile) = edit.gpu_accelerator_profile {
-        if !matches!(gpu_profile.as_str(), "NONE" | "AERIAL_CUDA" | "DOCA_DPU") {
-            return Err(NetconfError::invalid_value(format!(
-                "Invalid gpuAcceleratorProfile: {gpu_profile}"
-            )));
-        }
-    }
-    if let Some(ref policy_id) = edit.ai_rrm_policy_id {
+    if let Some(ref policy_id) = edit.rrm_policy_id {
         if policy_id.trim().is_empty() {
-            return Err(NetconfError::invalid_value("aiRrmPolicyId must not be empty"));
-        }
-    }
-    if let Some(ref orb) = edit.orbit_type {
-        if !matches!(orb.as_str(), "LEO" | "MEO" | "GEO" | "HAPS") {
-            return Err(NetconfError::invalid_value(format!("Invalid orbitType: {orb}")));
-        }
-    }
-    if let Some(ref pm) = edit.payload_mode {
-        if !matches!(pm.as_str(), "TRANSPARENT" | "REGENERATIVE_DU" | "REGENERATIVE_GNB") {
-            return Err(NetconfError::invalid_value(format!("Invalid payloadMode: {pm}")));
-        }
-    }
-    if let Some(ref bf) = edit.beam_footprint_mode {
-        if !matches!(bf.as_str(), "EARTH_FIXED" | "QUASI_EARTH_FIXED" | "MOVING") {
-            return Err(NetconfError::invalid_value(format!(
-                "Invalid beamFootprintMode: {bf}"
-            )));
-        }
-    }
-    if let Some(ref sm) = edit.sensing_mode {
-        if !matches!(
-            sm.as_str(),
-            "DISABLED" | "MONOSTATIC" | "BISTATIC" | "MULTISTATIC_NTN"
-        ) {
-            return Err(NetconfError::invalid_value(format!("Invalid sensingMode: {sm}")));
-        }
-    }
-    if let Some(ref sw) = edit.sensing_waveform {
-        if !matches!(sw.as_str(), "OFDM_JOINT" | "OTFS" | "FMCW_HYBRID") {
-            return Err(NetconfError::invalid_value(format!(
-                "Invalid sensingWaveform: {sw}"
-            )));
-        }
-    }
-    if let Some(prb) = edit.sensing_prb_budget_pct {
-        if prb > 100 {
-            return Err(NetconfError::invalid_value(format!(
-                "sensingPrbBudgetPct {prb} must be <= 100"
-            )));
+            return Err(NetconfError::invalid_value("rrmPolicyId must not be empty"));
         }
     }
     Ok(())
@@ -2395,27 +2275,17 @@ fn apply_ext_fields_candidate(
     cand_dirty: &mut std::collections::BTreeSet<String>,
 ) {
     macro_rules! set_opt {
-        ($field:ident, $leaf:expr, $conv:expr) => {
+        ($field:ident, $leaf:expr) => {
             if let Some(ref v) = edit.$field {
-                attrs.$field = Some($conv(v));
+                attrs.$field = Some(v.clone());
                 let k = leaf_prov_key(kind, id, $leaf);
                 cand_prov.insert(k.clone(), prov.clone());
                 cand_dirty.insert(k);
             }
         };
     }
-    set_opt!(administrative_state, "administrativeState", |v: &String| v.clone());
-    set_opt!(gpu_accelerator_profile, "gpuAcceleratorProfile", |v: &String| v.clone());
-    set_opt!(ai_rrm_policy_id, "aiRrmPolicyId", |v: &String| v.clone());
-    set_opt!(orbit_type, "orbitType", |v: &String| v.clone());
-    set_opt!(payload_mode, "payloadMode", |v: &String| v.clone());
-    set_opt!(beam_footprint_mode, "beamFootprintMode", |v: &String| v.clone());
-    set_opt!(ephemeris_epoch, "ephemerisEpoch", |v: &String| v.clone());
-    set_opt!(k_offset_ms, "kOffsetMs", |v: &u32| *v);
-    set_opt!(sensing_mode, "sensingMode", |v: &String| v.clone());
-    set_opt!(sensing_waveform, "sensingWaveform", |v: &String| v.clone());
-    set_opt!(sensing_prb_budget_pct, "sensingPrbBudgetPct", |v: &u32| *v);
-    set_opt!(privacy_mask_id, "privacyMaskId", |v: &String| v.clone());
+    set_opt!(administrative_state, "administrativeState");
+    set_opt!(rrm_policy_id, "rrmPolicyId");
 }
 
 fn apply_ext_fields_running(
@@ -2431,14 +2301,13 @@ fn apply_ext_fields_running(
     changed_targets: &mut Vec<String>,
 ) {
     macro_rules! set_run {
-        ($field:ident, $leaf:expr, $conv:expr) => {
+        ($field:ident, $leaf:expr) => {
             if let Some(ref v) = edit.$field {
-                let nv = $conv(v);
-                if run_attrs.$field.as_ref() != Some(&nv) {
+                if run_attrs.$field.as_ref() != Some(v) {
                     changed_targets.push(leaf_target_path(kind, id, $leaf));
                 }
-                run_attrs.$field = Some(nv.clone());
-                cand_attrs.$field = Some(nv);
+                run_attrs.$field = Some(v.clone());
+                cand_attrs.$field = Some(v.clone());
                 let k = leaf_prov_key(kind, id, $leaf);
                 run_prov.insert(k.clone(), prov.clone());
                 cand_prov.insert(k.clone(), prov.clone());
@@ -2446,18 +2315,8 @@ fn apply_ext_fields_running(
             }
         };
     }
-    set_run!(administrative_state, "administrativeState", |v: &String| v.clone());
-    set_run!(gpu_accelerator_profile, "gpuAcceleratorProfile", |v: &String| v.clone());
-    set_run!(ai_rrm_policy_id, "aiRrmPolicyId", |v: &String| v.clone());
-    set_run!(orbit_type, "orbitType", |v: &String| v.clone());
-    set_run!(payload_mode, "payloadMode", |v: &String| v.clone());
-    set_run!(beam_footprint_mode, "beamFootprintMode", |v: &String| v.clone());
-    set_run!(ephemeris_epoch, "ephemerisEpoch", |v: &String| v.clone());
-    set_run!(k_offset_ms, "kOffsetMs", |v: &u32| *v);
-    set_run!(sensing_mode, "sensingMode", |v: &String| v.clone());
-    set_run!(sensing_waveform, "sensingWaveform", |v: &String| v.clone());
-    set_run!(sensing_prb_budget_pct, "sensingPrbBudgetPct", |v: &u32| *v);
-    set_run!(privacy_mask_id, "privacyMaskId", |v: &String| v.clone());
+    set_run!(administrative_state, "administrativeState");
+    set_run!(rrm_policy_id, "rrmPolicyId");
 }
 
 fn apply_edits_to_candidate(
@@ -2474,7 +2333,7 @@ fn apply_edits_to_candidate(
                     snap.candidate_provenance.insert(k.clone(), prov.clone());
                     snap.candidate_dirty.insert(k);
                 }
-                if edit.gpu_accelerator_profile.is_some() || edit.ai_rrm_policy_id.is_some() {
+                if edit.rrm_policy_id.is_some() {
                     let ext = snap.candidate_du_ext.entry(edit.id.clone()).or_default();
                     let mut du_only = edit.clone();
                     du_only.administrative_state = None;
@@ -2534,7 +2393,7 @@ fn apply_edits_to_running(
                         changed_targets.push(leaf_target_path(edit.kind, &edit.id, "administrativeState"));
                     }
                 }
-                if edit.gpu_accelerator_profile.is_some() || edit.ai_rrm_policy_id.is_some() {
+                if edit.rrm_policy_id.is_some() {
                     let run_ext = snap.persisted.running_du_ext.entry(edit.id.clone()).or_default();
                     let cand_ext = snap.candidate_du_ext.entry(edit.id.clone()).or_default();
                     let mut du_only = edit.clone();
@@ -2596,31 +2455,18 @@ fn push_attr_leaves(
     id: &str,
     attrs: &ManagedAttributes,
 ) {
-    macro_rules! push_opt {
-        ($val_opt:expr, $leaf:expr) => {
-            if let Some(v) = $val_opt {
-                out.insert(
-                    leaf_prov_key(kind, id, $leaf),
-                    (leaf_target_path(kind, id, $leaf), Some(v)),
-                );
-            }
-        };
+    if let Some(ref v) = attrs.administrative_state {
+        out.insert(
+            leaf_prov_key(kind, id, "administrativeState"),
+            (leaf_target_path(kind, id, "administrativeState"), Some(v.clone())),
+        );
     }
-    push_opt!(attrs.administrative_state.clone(), "administrativeState");
-    push_opt!(attrs.gpu_accelerator_profile.clone(), "gpuAcceleratorProfile");
-    push_opt!(attrs.ai_rrm_policy_id.clone(), "aiRrmPolicyId");
-    push_opt!(attrs.orbit_type.clone(), "orbitType");
-    push_opt!(attrs.payload_mode.clone(), "payloadMode");
-    push_opt!(attrs.beam_footprint_mode.clone(), "beamFootprintMode");
-    push_opt!(attrs.ephemeris_epoch.clone(), "ephemerisEpoch");
-    push_opt!(attrs.k_offset_ms.map(|n| n.to_string()), "kOffsetMs");
-    push_opt!(attrs.sensing_mode.clone(), "sensingMode");
-    push_opt!(attrs.sensing_waveform.clone(), "sensingWaveform");
-    push_opt!(
-        attrs.sensing_prb_budget_pct.map(|n| n.to_string()),
-        "sensingPrbBudgetPct"
-    );
-    push_opt!(attrs.privacy_mask_id.clone(), "privacyMaskId");
+    if let Some(ref v) = attrs.rrm_policy_id {
+        out.insert(
+            leaf_prov_key(kind, id, "rrmPolicyId"),
+            (leaf_target_path(kind, id, "rrmPolicyId"), Some(v.clone())),
+        );
+    }
 }
 
 fn collect_leaf_snapshot(
@@ -2803,30 +2649,20 @@ fn render_managed_attrs_xml(
     intended_attr: &str,
 ) -> String {
     let mut xml = String::new();
-    macro_rules! emit_leaf {
-        ($opt:expr, $tag:expr) => {
-            if let Some(val) = $opt {
-                let a = format_prov_attrs(provenance, &leaf_prov_key(kind, id, $tag));
-                xml.push_str(&format!(
-                    "<{tag}{intended_attr}{a}>{}</{tag}>",
-                    xml_escape(&val.to_string()),
-                    tag = $tag
-                ));
-            }
-        };
+    if let Some(ref val) = attrs.administrative_state {
+        let a = format_prov_attrs(provenance, &leaf_prov_key(kind, id, "administrativeState"));
+        xml.push_str(&format!(
+            "<administrativeState{intended_attr}{a}>{}</administrativeState>",
+            xml_escape(val)
+        ));
     }
-    emit_leaf!(attrs.administrative_state.as_ref(), "administrativeState");
-    emit_leaf!(attrs.gpu_accelerator_profile.as_ref(), "gpuAcceleratorProfile");
-    emit_leaf!(attrs.ai_rrm_policy_id.as_ref(), "aiRrmPolicyId");
-    emit_leaf!(attrs.orbit_type.as_ref(), "orbitType");
-    emit_leaf!(attrs.payload_mode.as_ref(), "payloadMode");
-    emit_leaf!(attrs.beam_footprint_mode.as_ref(), "beamFootprintMode");
-    emit_leaf!(attrs.ephemeris_epoch.as_ref(), "ephemerisEpoch");
-    emit_leaf!(attrs.k_offset_ms.as_ref(), "kOffsetMs");
-    emit_leaf!(attrs.sensing_mode.as_ref(), "sensingMode");
-    emit_leaf!(attrs.sensing_waveform.as_ref(), "sensingWaveform");
-    emit_leaf!(attrs.sensing_prb_budget_pct.as_ref(), "sensingPrbBudgetPct");
-    emit_leaf!(attrs.privacy_mask_id.as_ref(), "privacyMaskId");
+    if let Some(ref val) = attrs.rrm_policy_id {
+        let a = format_prov_attrs(provenance, &leaf_prov_key(kind, id, "rrmPolicyId"));
+        xml.push_str(&format!(
+            "<rrmPolicyId{intended_attr}{a}>{}</rrmPolicyId>",
+            xml_escape(val)
+        ));
+    }
     xml
 }
 
@@ -2874,26 +2710,14 @@ fn check_edit_nacm(
     edit: &ObjectEdit,
 ) -> Result<(), NetconfError> {
     let module_name = edit.kind.yang_module_name();
-    macro_rules! chk {
-        ($opt:expr, $leaf:expr) => {
-            if $opt.is_some() {
-                let p = leaf_target_path(edit.kind, &edit.id, $leaf);
-                nacm.check_write_path(identity, module_name, &p, crate::nacm::AccessOp::Update)?;
-            }
-        };
+    if edit.administrative_state.is_some() {
+        let p = leaf_target_path(edit.kind, &edit.id, "administrativeState");
+        nacm.check_write_path(identity, module_name, &p, crate::nacm::AccessOp::Update)?;
     }
-    chk!(edit.administrative_state, "administrativeState");
-    chk!(edit.gpu_accelerator_profile, "gpuAcceleratorProfile");
-    chk!(edit.ai_rrm_policy_id, "aiRrmPolicyId");
-    chk!(edit.orbit_type, "orbitType");
-    chk!(edit.payload_mode, "payloadMode");
-    chk!(edit.beam_footprint_mode, "beamFootprintMode");
-    chk!(edit.ephemeris_epoch, "ephemerisEpoch");
-    chk!(edit.k_offset_ms, "kOffsetMs");
-    chk!(edit.sensing_mode, "sensingMode");
-    chk!(edit.sensing_waveform, "sensingWaveform");
-    chk!(edit.sensing_prb_budget_pct, "sensingPrbBudgetPct");
-    chk!(edit.privacy_mask_id, "privacyMaskId");
+    if edit.rrm_policy_id.is_some() {
+        let p = leaf_target_path(edit.kind, &edit.id, "rrmPolicyId");
+        nacm.check_write_path(identity, module_name, &p, crate::nacm::AccessOp::Update)?;
+    }
     Ok(())
 }
 
@@ -2911,9 +2735,7 @@ fn build_southbound_request(
             id: e.id.clone(),
             target_path: format!("{}/{}[id='{}']", e.kind.module_prefix(), e.kind.xml_tag(), e.id),
             administrative_state: e.administrative_state.clone(),
-            gpu_accelerator_profile: e.gpu_accelerator_profile.clone(),
-            ai_rrm_policy_id: e.ai_rrm_policy_id.clone(),
-            sensing_prb_budget_pct: e.sensing_prb_budget_pct,
+            rrm_policy_id: e.rrm_policy_id.clone(),
         })
         .collect();
     build_southbound_request_from_items(changes, commit_seq, username, session_id, meta)
@@ -2959,9 +2781,7 @@ fn diff_southbound_changes(
                 id: id.clone(),
                 target_path: format!("/demo-nrcelldu:managed-element/NRCellDU[id='{id}']"),
                 administrative_state: Some(st.clone()),
-                gpu_accelerator_profile: ext.and_then(|x| x.gpu_accelerator_profile.clone()),
-                ai_rrm_policy_id: ext.and_then(|x| x.ai_rrm_policy_id.clone()),
-                sensing_prb_budget_pct: ext.and_then(|x| x.sensing_prb_budget_pct),
+                rrm_policy_id: ext.and_then(|x| x.rrm_policy_id.clone()),
             });
         }
     }
@@ -2972,9 +2792,7 @@ fn diff_southbound_changes(
                 id: rec.id.clone(),
                 target_path: format!("{}/{}[id='{}']", rec.kind.module_prefix(), rec.kind.xml_tag(), rec.id),
                 administrative_state: rec.attrs.administrative_state.clone(),
-                gpu_accelerator_profile: rec.attrs.gpu_accelerator_profile.clone(),
-                ai_rrm_policy_id: rec.attrs.ai_rrm_policy_id.clone(),
-                sensing_prb_budget_pct: rec.attrs.sensing_prb_budget_pct,
+                rrm_policy_id: rec.attrs.rrm_policy_id.clone(),
             });
         }
     }
@@ -3057,8 +2875,8 @@ fn render_nmda_xml(
 
     let mut xml = format!("<managed-element xmlns=\"{DEMO_NS}\"{or_ns}>{du_inner}</managed-element>");
 
-    // Group non-DU records by their target 3GPP namespace (O-CU, NTN, ISAC)
-    for target_ns in [OCU_NRM_NS, NTN_NRM_NS, ISAC_NRM_NS] {
+    // Render O-CU records in author-namespaced mgunjan-nrcellcu container
+    for target_ns in [OCU_NRM_NS] {
         let mut ns_inner = String::new();
         for rec in cu_objects
             .values()
@@ -3407,7 +3225,7 @@ mod tests {
             .get_config_xml_with_provenance("running", true)
             .await
             .unwrap();
-        assert!(with_prov.contains("xmlns:o1p=\"urn:o1:provenance:1.0\""));
+        assert!(with_prov.contains(&format!("xmlns:o1p=\"{PROVENANCE_NS}\"")));
         assert!(with_prov.contains("o1p:owner=\"smo\""));
         assert!(with_prov.contains("o1p:session-id=\"5\""));
         assert!(with_prov.contains("o1p:tx-id=\"tx-edit-100\""));
@@ -3492,7 +3310,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ocu_gpu_airan_per_leaf_provenance_southbound_and_pod_restart_rollback() {
+    async fn ocu_per_leaf_provenance_southbound_and_pod_restart_rollback() {
         let dir = tempdir().unwrap();
         let state_file = dir.path().join("ocu_state.json");
         let eng = DatastoreEngine::open(&state_file, true).unwrap();
@@ -3510,31 +3328,25 @@ mod tests {
                     kind: ManagedFunctionKind::GNBCUCPFunction,
                     id: "cucp-1".into(),
                     administrative_state: Some("UNLOCKED".into()),
-                    gpu_accelerator_profile: Some("NONE".into()),
-                    ai_rrm_policy_id: Some("rrm-base-v1".into()),
-                    ..Default::default()
+                    rrm_policy_id: Some("rrm-base-v1".into()),
                 },
                 ObjectEdit {
                     kind: ManagedFunctionKind::GNBCUUPFunction,
                     id: "cuup-1".into(),
                     administrative_state: Some("UNLOCKED".into()),
-                    gpu_accelerator_profile: Some("DOCA_DPU".into()),
-                    ..Default::default()
+                    rrm_policy_id: Some("rrm-up-v1".into()),
                 },
                 ObjectEdit {
                     kind: ManagedFunctionKind::NRCellCU,
                     id: "cu-cell-1".into(),
                     administrative_state: Some("UNLOCKED".into()),
-                    gpu_accelerator_profile: Some("AERIAL_CUDA".into()),
-                    ai_rrm_policy_id: Some("rrm-energy-v1".into()),
-                    ..Default::default()
+                    rrm_policy_id: Some("rrm-energy-v1".into()),
                 },
                 ObjectEdit {
                     kind: ManagedFunctionKind::NRCellDU,
                     id: "cell-1".into(),
                     administrative_state: Some("UNLOCKED".into()),
-                    gpu_accelerator_profile: Some("AERIAL_CUDA".into()),
-                    ..Default::default()
+                    rrm_policy_id: Some("rrm-du-v1".into()),
                 },
             ],
             "smo",
@@ -3558,24 +3370,23 @@ mod tests {
             .unwrap();
         assert!(xml_prov.contains("<GNBCUCPFunction><id>cucp-1</id>"));
         assert!(xml_prov.contains("<GNBCUUPFunction><id>cuup-1</id>"));
-        assert!(xml_prov.contains("DOCA_DPU"));
-        assert!(xml_prov.contains("AERIAL_CUDA"));
+        assert!(xml_prov.contains("rrm-energy-v1"));
         assert!(xml_prov.contains("o1p:writer-origin=\"o1-client\""));
 
-        // 3. Southbound GPU dApp updates ONLY aiRrmPolicyId on NRCellCU while E2 xApp updates SHUTTINGDOWN
+        // 3. Southbound RAN controller updates ONLY rrmPolicyId on NRCellCU while E2 xApp updates SHUTTINGDOWN
         eng.apply_southbound_sync(
             &[ObjectEdit {
                 kind: ManagedFunctionKind::NRCellCU,
                 id: "cu-cell-1".into(),
-                ai_rrm_policy_id: Some("rrm-slot-gpu-v9".into()),
+                rrm_policy_id: Some("rrm-son-v9".into()),
                 ..Default::default()
             }],
-            "aerial-dapp",
-            WriterOrigin::GpuDapp,
+            "son-ctrl",
+            WriterOrigin::RanController,
             WriteMeta {
-                tx_id: Some("tx-gpu-dapp-9".into()),
+                tx_id: Some("tx-son-9".into()),
                 traceparent: None,
-                writer_origin: WriterOrigin::GpuDapp,
+                writer_origin: WriterOrigin::RanController,
             },
         )
         .await
@@ -3599,11 +3410,11 @@ mod tests {
             .get_config_xml_with_provenance("running", true)
             .await
             .unwrap();
-        assert!(mixed_prov.contains("o1p:owner=\"aerial-dapp\""));
-        assert!(mixed_prov.contains("o1p:writer-origin=\"gpu-dapp\""));
+        assert!(mixed_prov.contains("o1p:owner=\"son-ctrl\""));
+        assert!(mixed_prov.contains("o1p:writer-origin=\"ran-controller\""));
         assert!(mixed_prov.contains("o1p:owner=\"ric-xapp-es\""));
         assert!(mixed_prov.contains("o1p:writer-origin=\"e2-xapp\""));
-        // gpuAcceleratorProfile on NRCellCU still retains smo's o1-client ownership
+        // GNBCUCPFunction still retains smo's o1-client ownership
         assert!(mixed_prov.contains("o1p:owner=\"smo\""));
 
         // 4. Concurrent O-CU + O-DU confirmed commit followed by pod crash/restart (T3a/T3c)

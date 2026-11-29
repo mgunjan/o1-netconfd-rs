@@ -1,26 +1,33 @@
-//! Built-in zero-dependency HTTP/1.1 6G Fleet Mission-Control Visualizer (`--dashboard`, `#20`).
+//! Built-in HTTP/1.1 Multi-Node O1 Fleet Inspector & Live Wire-NETCONF Harness (`--dashboard`, `#20`).
 //!
-//! Visualizes `N` live O1 NETCONF-over-SSH servers running in a single Rust process across
-//! **GPU AI-RAN (`O-CU`/`O-DU`)**, **6G Regenerative LEO NTN**, and **6G ISAC Sensing**, with
-//! interactive `H1` vs `H2` multi-writer contention, LEO `LOS`/`AOS` orbital passes, `T4` radio
-//! failures, and per-node NMDA `<operational>` + `o1p:*` causal provenance inspection.
+//! Every fault scenario triggered from this dashboard executes **real loopback SSH2 NETCONF wire
+//! sessions** (`russh::client` connecting to each node's TCP port, negotiating the `netconf`
+//! subsystem, and sending framed XML RPCs) followed by an independent reconnecting SSH2 verifier
+//! session that runs both:
+//!   1. **State Read-Back (`M1` + `S1` fallback)**: `<get-config>` on `<running>`, and
+//!   2. **Causal Evidence (`M4b` + `Q3` NMDA)**: `<create-subscription>` replay + `<get-data>` on `ds:operational`.
+//!
+//! No datastore shortcuts or hardcoded verdict strings are used, and resident memory (`RSS`) is
+//! read strictly from the host OS (`/proc/self/statm` or `ps -o rss=`), returning `None` if unavailable.
 
-use crate::datastore::{
-    ChangedBy, DatastoreEngine, ManagedFunctionKind, NotificationPayload, ObjectEdit, WriteMeta,
-    WriterOrigin,
-};
-use crate::rpc::{handle_rpc, NETCONF_BASE_NS};
+use crate::datastore::{ChangedBy, DatastoreEngine, NotificationPayload};
+use crate::framing::{encode_frame, try_decode_frame, FramingMode};
+use crate::rpc::NETCONF_BASE_NS;
 use crate::sdk::{FleetNodeArchetype, FleetNodeDescriptor};
-use crate::southbound::OperationalStateEntry;
-use anyhow::Result;
+use crate::southbound::LocalRadioSimulator;
+use anyhow::{anyhow, Result};
+use chrono::{SecondsFormat, Utc};
+use russh::ChannelMsg;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
+use tokio::time::timeout;
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Scoreboard {
@@ -32,11 +39,15 @@ pub struct Scoreboard {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct NodeVerdictBadge {
-    pub history_kind: String, // "BASELINE" | "H1_MINE" | "H2_COMPETING" | "NTN_OBC_ECLIPSE" | "T4_RADIO_FAIL" | "SERVER_ROLLBACK"
-    pub q1_readback_verdict: String,
-    pub q1_error: bool,
-    pub q2_q3_verdict: String,
+pub struct NodeEvaluation {
+    pub ground_truth_label: String,
+    pub attempted_session_id: u64,
+    pub m1_attribution: String,
+    pub s1_decision: String,
+    pub s1_error: bool,
+    pub m4b_attribution: String,
+    pub q3_operational_state: String,
+    pub m4b_matches_truth: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -54,7 +65,7 @@ pub struct FleetNodeView {
     pub wal_head_short: String,
     pub wal_valid: bool,
     pub headline_metric: String,
-    pub badge: NodeVerdictBadge,
+    pub evaluation: Option<NodeEvaluation>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -71,8 +82,8 @@ pub struct RecentWalEvent {
 #[derive(Debug, Clone, Serialize)]
 pub struct FleetSnapshotResponse {
     pub node_count: usize,
-    pub process_rss_mb: f64,
-    pub per_node_rss_mb: f64,
+    pub process_rss_mb: Option<f64>,
+    pub per_node_rss_mb: Option<f64>,
     pub scoreboard: Scoreboard,
     pub nodes: Vec<FleetNodeView>,
     pub recent_events: Vec<RecentWalEvent>,
@@ -92,28 +103,53 @@ pub struct NodeDetailResponse {
 pub struct DashboardState {
     descriptors: Vec<FleetNodeDescriptor>,
     engines: Vec<DatastoreEngine>,
+    radios: Vec<Arc<LocalRadioSimulator>>,
+    smo_creds: (String, String),
+    ops2_creds: (String, String),
     scoreboard: Mutex<Scoreboard>,
-    badges: Mutex<HashMap<usize, NodeVerdictBadge>>,
+    evaluations: Mutex<HashMap<usize, NodeEvaluation>>,
     step_seq: AtomicU64,
 }
 
 impl DashboardState {
-    pub fn new(descriptors: Vec<FleetNodeDescriptor>, engines: Vec<DatastoreEngine>) -> Arc<Self> {
+    pub fn new(
+        descriptors: Vec<FleetNodeDescriptor>,
+        engines: Vec<DatastoreEngine>,
+        radios: Vec<Arc<LocalRadioSimulator>>,
+        users: &HashMap<String, String>,
+    ) -> Arc<Self> {
+        let smo_pass = users
+            .get("smo")
+            .cloned()
+            .unwrap_or_else(|| "smopass".to_string());
+        let ops2_pass = users
+            .get("ops2")
+            .cloned()
+            .unwrap_or_else(|| "ops2pass".to_string());
         Arc::new(Self {
             descriptors,
             engines,
+            radios,
+            smo_creds: ("smo".to_string(), smo_pass),
+            ops2_creds: ("ops2".to_string(), ops2_pass),
             scoreboard: Mutex::new(Scoreboard::default()),
-            badges: Mutex::new(HashMap::new()),
+            evaluations: Mutex::new(HashMap::new()),
             step_seq: AtomicU64::new(1),
         })
     }
 
     pub async fn build_snapshot(&self) -> FleetSnapshotResponse {
         let count = self.descriptors.len();
-        let rss_mb = current_process_rss_mb();
-        let per_node_mb = if count > 0 { rss_mb / (count as f64) } else { rss_mb };
+        let rss_mb = current_process_rss_mb().map(|v| (v * 10.0).round() / 10.0);
+        let per_node_mb = rss_mb.and_then(|v| {
+            if count > 0 {
+                Some(((v / count as f64) * 100.0).round() / 100.0)
+            } else {
+                None
+            }
+        });
 
-        let badges_map = self.badges.lock().await.clone();
+        let eval_map = self.evaluations.lock().await.clone();
         let scoreboard = self.scoreboard.lock().await.clone();
 
         let mut nodes = Vec::with_capacity(count);
@@ -180,13 +216,6 @@ impl DashboardState {
             let (admin_state, op_state, owner, origin, tx_id, headline) =
                 summarize_node_from_xml(desc.archetype, &op_xml);
 
-            let badge = badges_map.get(&idx).cloned().unwrap_or(NodeVerdictBadge {
-                history_kind: "BASELINE".to_string(),
-                q1_readback_verdict: "IDLE (IN SYNC)".to_string(),
-                q1_error: false,
-                q2_q3_verdict: format!("VERIFIED ({owner} · {origin})"),
-            });
-
             nodes.push(FleetNodeView {
                 node_index: idx,
                 node_id: desc.node_id.clone(),
@@ -201,7 +230,7 @@ impl DashboardState {
                 wal_head_short: chain.head_hash.chars().take(12).collect(),
                 wal_valid: chain.valid,
                 headline_metric: headline,
-                badge,
+                evaluation: eval_map.get(&idx).cloned(),
             });
         }
 
@@ -210,8 +239,8 @@ impl DashboardState {
 
         FleetSnapshotResponse {
             node_count: count,
-            process_rss_mb: (rss_mb * 10.0).round() / 10.0,
-            per_node_rss_mb: (per_node_mb * 100.0).round() / 100.0,
+            process_rss_mb: rss_mb,
+            per_node_rss_mb: per_node_mb,
             scoreboard,
             nodes,
             recent_events,
@@ -237,341 +266,574 @@ impl DashboardState {
         })
     }
 
-    /// Scenario 1: Inject paired H1 (SMO succeeded, reply lost) vs H2 (SMO dropped, competing loop wrote)
-    /// across up to 8 fleet nodes simultaneously!
+    /// Scenario 1: Execute paired H1 (SMO wire commit succeeded, reply dropped) vs H2 (SMO dropped
+    /// before commit, `ops2` wrote over separate SSH2 session) and run wire reconnect agents.
     pub async fn inject_paired_h1_h2(&self) {
         let step = self.step_seq.fetch_add(1, Ordering::Relaxed);
-        let n = self.engines.len();
-        let mut wrong = 0u64;
-        let mut exact = 0u64;
-        let mut badges = self.badges.lock().await;
+        let n = self.descriptors.len();
+        if n == 0 {
+            return;
+        }
+        let batch = n.min(6);
+        let mut evals = self.evaluations.lock().await;
+        let mut sb = self.scoreboard.lock().await;
+        sb.scenarios_injected += 1;
 
-        for slot in 0..n.min(8) {
-            let idx = ((step as usize * 3) + slot) % n;
+        for slot in 0..batch {
+            let idx = ((step as usize * 2) + slot) % n;
             let desc = &self.descriptors[idx];
-            let eng = &self.engines[idx];
-            let sid = eng.allocate_session_id().await.unwrap_or(1);
+            if let Some(r) = self.radios.get(idx) {
+                r.set_fail_apply_for(&primary_cell_id(idx), false);
+            }
+            let cell_id = primary_cell_id(idx);
             let is_h1 = slot % 2 == 0;
 
-            let (kind, id) = primary_object_for(idx, desc.archetype);
-            let mut lock_first = ObjectEdit::new(kind, &id);
-            lock_first.administrative_state = Some("LOCKED".to_string());
-            let _ = eng
-                .edit_objects_with_meta("running", &[lock_first], "pre-stage", 1, None, WriteMeta::default())
-                .await;
-
-            if is_h1 {
-                // H1: SMO's own unlock succeeded (only reply was lost)
-                let mut ed = ObjectEdit::new(kind, &id);
-                ed.administrative_state = Some("UNLOCKED".to_string());
-                let tx = format!("tx-smo-h1-{step}-{idx}");
-                let _ = eng
-                    .edit_objects_with_meta(
-                        "running",
-                        &[ed],
-                        "smo-agent",
-                        sid,
-                        Some("10.0.1.10".to_string()),
-                        WriteMeta {
-                            tx_id: Some(tx.clone()),
-                            traceparent: None,
-                            writer_origin: WriterOrigin::O1Client,
-                        },
-                    )
-                    .await;
-                let _ = eng.upsert_operational_state(OperationalStateEntry::default_from_admin(kind, &id, "UNLOCKED")).await;
-                exact += 1;
-                badges.insert(
-                    idx,
-                    NodeVerdictBadge {
-                        history_kind: "H1_MINE".to_string(),
-                        q1_readback_verdict: "MINE (Lucky Guess)".to_string(),
-                        q1_error: false,
-                        q2_q3_verdict: format!("EXACT: MINE (tx={tx})"),
-                    },
-                );
-            } else {
-                // H2: SMO's request never arrived; competing loop unlocked/modified it!
-                let (comp_user, comp_origin) = match desc.archetype {
-                    FleetNodeArchetype::AiRanCuDu => ("aerial-dapp", WriterOrigin::GpuDapp),
-                    FleetNodeArchetype::LeoNtnRegenerative => ("gw-handover", WriterOrigin::FeederHandover),
-                    FleetNodeArchetype::Isac6gSensing => ("isac-tracker", WriterOrigin::IsacSensingLoop),
-                };
-                let mut ed = ObjectEdit::new(kind, &id);
-                ed.administrative_state = Some("UNLOCKED".to_string());
-                let tx = format!("tx-h2-{}-{step}", comp_origin.as_str());
-                let _ = eng
-                    .edit_objects_with_meta(
-                        "running",
-                        &[ed],
-                        comp_user,
-                        sid + 100,
-                        Some("10.0.9.99".to_string()),
-                        WriteMeta {
-                            tx_id: Some(tx),
-                            traceparent: None,
-                            writer_origin: comp_origin,
-                        },
-                    )
-                    .await;
-                let _ = eng.upsert_operational_state(OperationalStateEntry::default_from_admin(kind, &id, "UNLOCKED")).await;
-                wrong += 1;
-                exact += 1;
-                badges.insert(
-                    idx,
-                    NodeVerdictBadge {
-                        history_kind: "H2_COMPETING".to_string(),
-                        q1_readback_verdict: "WRONG CREDIT! (Assumed MINE)".to_string(),
-                        q1_error: true,
-                        q2_q3_verdict: format!("EXACT: NOT_MINE ({comp_user} · {})", comp_origin.as_str()),
-                    },
-                );
-            }
-        }
-
-        let mut sb = self.scoreboard.lock().await;
-        sb.scenarios_injected += 1;
-        sb.total_verdicts += wrong + (n.min(8) as u64 - wrong);
-        sb.readback_wrong_credit += wrong;
-        sb.provenance_exact += exact;
-    }
-
-    /// Scenario 2: LEO NTN Orbital Eclipse & AOS Contact Pass
-    pub async fn inject_ntn_orbital_pass(&self) {
-        let step = self.step_seq.fetch_add(1, Ordering::Relaxed);
-        let mut badges = self.badges.lock().await;
-        let mut sb = self.scoreboard.lock().await;
-        sb.scenarios_injected += 1;
-
-        for (idx, desc) in self.descriptors.iter().enumerate() {
-            if desc.archetype != FleetNodeArchetype::LeoNtnRegenerative {
+            // 1. Pre-stage LOCKED over SSH2 wire
+            let Ok(mut pre) =
+                SshNetconfClient::connect(desc.ssh_addr, &self.smo_creds.0, &self.smo_creds.1).await
+            else {
                 continue;
-            }
-            let eng = &self.engines[idx];
-            let sid = eng.allocate_session_id().await.unwrap_or(1);
-            let (_, id) = primary_object_for(idx, desc.archetype);
-            let in_eclipse = ((idx + step as usize) % 2) == 0;
+            };
+            let _ = pre
+                .send_rpc(&build_nrcelldu_edit_rpc("1", "running", &cell_id, "LOCKED", None, None))
+                .await;
+            pre.disconnect().await;
 
-            if in_eclipse {
-                let mut ed = ObjectEdit::new(ManagedFunctionKind::NTNFunction, &id);
-                ed.administrative_state = Some("LOCKED".to_string());
-                let _ = eng
-                    .edit_objects_with_meta(
-                        "running",
-                        &[ed],
-                        "sat-obc-power",
-                        sid,
+            let t0 = (Utc::now() - chrono::Duration::milliseconds(5))
+                .to_rfc3339_opts(SecondsFormat::Millis, true);
+
+            // 2. Open SMO's attempted write session over SSH2 wire
+            let Ok(mut smo_writer) =
+                SshNetconfClient::connect(desc.ssh_addr, &self.smo_creds.0, &self.smo_creds.1).await
+            else {
+                continue;
+            };
+            let attempted_sid = smo_writer.session_id;
+
+            let expected_attr = if is_h1 {
+                let tx = format!("tx-h1-{step}-{idx}");
+                let _ = smo_writer
+                    .send_rpc(&build_nrcelldu_edit_rpc(
+                        "2",
+                        "candidate",
+                        &cell_id,
+                        "UNLOCKED",
+                        Some(&tx),
                         None,
-                        WriteMeta {
-                            tx_id: Some(format!("tx-eclipse-{step}-{idx}")),
-                            traceparent: None,
-                            writer_origin: WriterOrigin::SatObcAutonomy,
-                        },
-                    )
+                    ))
                     .await;
-                let mut op = OperationalStateEntry::default_from_admin(
-                    ManagedFunctionKind::NTNFunction,
-                    &id,
-                    "LOCKED",
-                );
-                op.battery_soc_pct = Some(31);
-                eng.upsert_operational_state(op).await;
-
-                sb.total_verdicts += 1;
-                sb.readback_wrong_credit += 1;
-                sb.provenance_exact += 1;
-                badges.insert(
-                    idx,
-                    NodeVerdictBadge {
-                        history_kind: "NTN_OBC_ECLIPSE".to_string(),
-                        q1_readback_verdict: "BLIND RETRY! (Ignores Eclipse Lock)".to_string(),
-                        q1_error: true,
-                        q2_q3_verdict: "SAFE BACKOFF (sat-obc · SoC 31% · LOS)".to_string(),
-                    },
-                );
+                let _ = smo_writer
+                    .send_rpc(&format!(
+                        "<rpc xmlns=\"{NETCONF_BASE_NS}\" message-id=\"3\" tx-id=\"{tx}\"><commit/></rpc>"
+                    ))
+                    .await;
+                smo_writer.disconnect().await;
+                "MINE"
             } else {
-                let mut ed = ObjectEdit::new(ManagedFunctionKind::NTNFunction, &id);
-                ed.administrative_state = Some("UNLOCKED".to_string());
-                ed.beam_footprint_mode = Some("QUASI_EARTH_FIXED".to_string());
-                let _ = eng
-                    .edit_objects_with_meta(
-                        "running",
-                        &[ed],
-                        "smo-ntn-ctrl",
-                        sid,
-                        None,
-                        WriteMeta {
-                            tx_id: Some(format!("tx-aos-callhome-{step}-{idx}")),
-                            traceparent: None,
-                            writer_origin: WriterOrigin::FeederHandover,
-                        },
-                    )
-                    .await;
-                let mut op = OperationalStateEntry::default_from_admin(
-                    ManagedFunctionKind::NTNFunction,
-                    &id,
-                    "UNLOCKED",
-                );
-                op.rtt_ms = Some(34);
-                op.doppler_shift_hz = Some("+44900.0".to_string());
-                op.battery_soc_pct = Some(92);
-                eng.upsert_operational_state(op).await;
+                // H2: SMO drops before commit; competing `ops2` session writes UNLOCKED over SSH2
+                smo_writer.disconnect().await;
+                if let Ok(mut ops2_writer) =
+                    SshNetconfClient::connect(desc.ssh_addr, &self.ops2_creds.0, &self.ops2_creds.1)
+                        .await
+                {
+                    let tx = format!("tx-h2-{step}-{idx}");
+                    let _ = ops2_writer
+                        .send_rpc(&build_nrcelldu_edit_rpc(
+                            "2",
+                            "running",
+                            &cell_id,
+                            "UNLOCKED",
+                            Some(&tx),
+                            Some("e2-xapp"),
+                        ))
+                        .await;
+                    ops2_writer.disconnect().await;
+                }
+                "NOT_MINE"
+            };
 
+            // 3. Reconnecting SSH2 verifier session collects wire <get-config>, <create-subscription>, and <get-data>
+            if let Ok(ev) = evaluate_node_over_ssh(
+                desc.ssh_addr,
+                &self.smo_creds,
+                &cell_id,
+                attempted_sid,
+                &t0,
+                if is_h1 { "H1 (Reply Lost)" } else { "H2 (Competing Writer)" },
+                expected_attr,
+                true,
+            )
+            .await
+            {
                 sb.total_verdicts += 1;
-                sb.provenance_exact += 1;
-                badges.insert(
-                    idx,
-                    NodeVerdictBadge {
-                        history_kind: "H1_MINE".to_string(),
-                        q1_readback_verdict: "AOS UNLOCKED".to_string(),
-                        q1_error: false,
-                        q2_q3_verdict: "AOS CALL-HOME REPLAYED (34ms RTT)".to_string(),
-                    },
-                );
+                if ev.s1_decision == "CREDIT" && expected_attr != "MINE" {
+                    sb.readback_wrong_credit += 1;
+                }
+                if ev.m4b_matches_truth {
+                    sb.provenance_exact += 1;
+                }
+                evals.insert(idx, ev);
             }
         }
     }
 
-    /// Scenario 3: T4 Cross-Layer Southbound Radio Failure (`<running>` UNLOCKED, `<operational>` DISABLED/FAILED)
+    /// Scenario 2: Southbound radio fault (`T4`): wire `<edit-config>` sets `<running>=UNLOCKED`,
+    /// while `LocalRadioSimulator` fails activation so wire `<get-data>` reports `DISABLED`/`FAILED`.
     pub async fn inject_t4_radio_fault(&self) {
         let step = self.step_seq.fetch_add(1, Ordering::Relaxed);
-        let mut badges = self.badges.lock().await;
+        let n = self.descriptors.len();
+        if n == 0 {
+            return;
+        }
+        let mut evals = self.evaluations.lock().await;
         let mut sb = self.scoreboard.lock().await;
         sb.scenarios_injected += 1;
 
-        let n = self.engines.len();
         for offset in 0..n.min(4) {
             let idx = ((step as usize * 2) + offset) % n;
             let desc = &self.descriptors[idx];
-            let eng = &self.engines[idx];
-            let sid = eng.allocate_session_id().await.unwrap_or(1);
-            let (kind, id) = primary_object_for(idx, desc.archetype);
+            let cell_id = primary_cell_id(idx);
 
-            let mut ed = ObjectEdit::new(kind, &id);
-            ed.administrative_state = Some("UNLOCKED".to_string());
-            let _ = eng
-                .edit_objects_with_meta(
-                    "running",
-                    &[ed],
-                    "smo-agent",
-                    sid,
-                    None,
-                    WriteMeta {
-                        tx_id: Some(format!("tx-t4-{step}-{idx}")),
-                        traceparent: None,
-                        writer_origin: WriterOrigin::O1Client,
-                    },
-                )
+            let Ok(mut pre) =
+                SshNetconfClient::connect(desc.ssh_addr, &self.smo_creds.0, &self.smo_creds.1).await
+            else {
+                continue;
+            };
+            let _ = pre
+                .send_rpc(&build_nrcelldu_edit_rpc("1", "running", &cell_id, "LOCKED", None, None))
                 .await;
+            pre.disconnect().await;
 
-            let mut degraded = OperationalStateEntry::default_from_admin(kind, &id, "LOCKED");
-            degraded.operational_state = "DISABLED".to_string();
-            degraded.availability_status = "FAILED".to_string();
-            degraded.cell_state = "INACTIVE".to_string();
-            degraded.last_error = Some("RU optical fronthaul LOS / PLL fault (T4)".to_string());
-            eng.upsert_operational_state(degraded).await;
+            if let Some(r) = self.radios.get(idx) {
+                r.set_fail_apply_for(&cell_id, true);
+            }
 
-            sb.total_verdicts += 1;
-            sb.readback_silent_t4_miss += 1;
-            sb.provenance_exact += 1;
-            badges.insert(
-                idx,
-                NodeVerdictBadge {
-                    history_kind: "T4_RADIO_FAIL".to_string(),
-                    q1_readback_verdict: "FALSE SUCCESS! (<running>=UNLOCKED)".to_string(),
-                    q1_error: true,
-                    q2_q3_verdict: "CAUGHT T4: MINE + <operational>=FAILED".to_string(),
-                },
-            );
+            let t0 = (Utc::now() - chrono::Duration::milliseconds(5))
+                .to_rfc3339_opts(SecondsFormat::Millis, true);
+            let Ok(mut writer) =
+                SshNetconfClient::connect(desc.ssh_addr, &self.smo_creds.0, &self.smo_creds.1).await
+            else {
+                continue;
+            };
+            let attempted_sid = writer.session_id;
+            let tx = format!("tx-t4-{step}-{idx}");
+            let _ = writer
+                .send_rpc(&build_nrcelldu_edit_rpc(
+                    "2",
+                    "running",
+                    &cell_id,
+                    "UNLOCKED",
+                    Some(&tx),
+                    None,
+                ))
+                .await;
+            writer.disconnect().await;
+
+            if let Ok(ev) = evaluate_node_over_ssh(
+                desc.ssh_addr,
+                &self.smo_creds,
+                &cell_id,
+                attempted_sid,
+                &t0,
+                "T4 (Radio Activation Failed)",
+                "MINE",
+                false,
+            )
+            .await
+            {
+                sb.total_verdicts += 1;
+                if ev.s1_decision == "CREDIT" && ev.q3_operational_state != "ENABLED" {
+                    sb.readback_silent_t4_miss += 1;
+                }
+                if ev.m4b_matches_truth {
+                    sb.provenance_exact += 1;
+                }
+                evals.insert(idx, ev);
+            }
         }
     }
 
-    /// Scenario 4: Confirmed-Commit Timeout / Crash Rollback (`T3a`/`T3c`)
+    /// Scenario 3: Ephemeral confirmed-commit session drop (`T1`/`T3`): SMO starts `<commit><confirmed/>`
+    /// (`LOCKED` -> `UNLOCKED`) over SSH2 and drops without confirming; server rolls back to `LOCKED`
+    /// and emits `<changed-by><server/></changed-by>`.
     pub async fn inject_crash_rollback(&self) {
         let step = self.step_seq.fetch_add(1, Ordering::Relaxed);
-        let mut badges = self.badges.lock().await;
+        let n = self.descriptors.len();
+        if n == 0 {
+            return;
+        }
+        let mut evals = self.evaluations.lock().await;
         let mut sb = self.scoreboard.lock().await;
         sb.scenarios_injected += 1;
 
-        let n = self.engines.len();
         for offset in 0..n.min(4) {
             let idx = (step as usize + offset * 2) % n;
             let desc = &self.descriptors[idx];
-            let eng = &self.engines[idx];
-            let sid = eng.allocate_session_id().await.unwrap_or(1);
-            let (kind, id) = primary_object_for(idx, desc.archetype);
-
-            let mut ed = ObjectEdit::new(kind, &id);
-            ed.administrative_state = Some("LOCKED".to_string());
-            let _ = eng
-                .edit_objects_with_meta("candidate", &[ed], "smo-agent", sid, None, WriteMeta::default())
-                .await;
-            let pid = format!("tok-crash-{step}-{idx}");
-            let _ = eng
-                .commit(true, 1, Some(pid.clone()), None, "smo-agent", sid, None)
-                .await;
-            let _ = eng.cancel_commit(Some(pid.clone()), "smo-agent", sid).await;
-
-            // Verify stale persist-id probe is strictly rejected with invalid-value
-            let stale_probe = format!(
-                "<rpc xmlns=\"{NETCONF_BASE_NS}\" message-id=\"99\"><commit><persist-id>{pid}</persist-id></commit></rpc>"
-            );
-            let probe_res = handle_rpc(&stale_probe, eng, "smo-agent", sid, None).await;
-            let rejected = probe_res.reply_xml.contains("invalid-value");
-
-            sb.total_verdicts += 1;
-            sb.readback_wrong_credit += 1;
-            if rejected {
-                sb.provenance_exact += 1;
+            let cell_id = primary_cell_id(idx);
+            if let Some(r) = self.radios.get(idx) {
+                r.set_fail_apply_for(&cell_id, false);
             }
-            badges.insert(
-                idx,
-                NodeVerdictBadge {
-                    history_kind: "SERVER_ROLLBACK".to_string(),
-                    q1_readback_verdict: "STALE TOKEN ACCEPTED (netopeer2 T3a)".to_string(),
-                    q1_error: true,
-                    q2_q3_verdict: "ROLLED BACK + STALE TOKEN REJECTED".to_string(),
-                },
-            );
+
+            let Ok(mut pre) =
+                SshNetconfClient::connect(desc.ssh_addr, &self.smo_creds.0, &self.smo_creds.1).await
+            else {
+                continue;
+            };
+            let _ = pre
+                .send_rpc(&build_nrcelldu_edit_rpc("1", "running", &cell_id, "LOCKED", None, None))
+                .await;
+            pre.disconnect().await;
+
+            let t0 = (Utc::now() - chrono::Duration::milliseconds(5))
+                .to_rfc3339_opts(SecondsFormat::Millis, true);
+            let Ok(mut writer) =
+                SshNetconfClient::connect(desc.ssh_addr, &self.smo_creds.0, &self.smo_creds.1).await
+            else {
+                continue;
+            };
+            let attempted_sid = writer.session_id;
+            let _ = writer
+                .send_rpc(&build_nrcelldu_edit_rpc(
+                    "2",
+                    "candidate",
+                    &cell_id,
+                    "UNLOCKED",
+                    None,
+                    None,
+                ))
+                .await;
+            let _ = writer
+                .send_rpc(&format!(
+                    "<rpc xmlns=\"{NETCONF_BASE_NS}\" message-id=\"3\"><commit><confirmed/><confirm-timeout>60</confirm-timeout></commit></rpc>"
+                ))
+                .await;
+            // Closing SSH session triggers RFC 6241 ephemeral confirmed-commit rollback
+            let _ = writer
+                .send_rpc(&format!(
+                    "<rpc xmlns=\"{NETCONF_BASE_NS}\" message-id=\"4\"><close-session/></rpc>"
+                ))
+                .await;
+            writer.disconnect().await;
+
+            if let Ok(ev) = evaluate_node_over_ssh(
+                desc.ssh_addr,
+                &self.smo_creds,
+                &cell_id,
+                attempted_sid,
+                &t0,
+                "T1 (Confirmed-Commit Rollback)",
+                "ROLLED_BACK",
+                false,
+            )
+            .await
+            {
+                sb.total_verdicts += 1;
+                if ev.m4b_matches_truth {
+                    sb.provenance_exact += 1;
+                }
+                evals.insert(idx, ev);
+            }
         }
     }
 
     pub async fn reset_baseline(&self) {
-        self.badges.lock().await.clear();
+        self.evaluations.lock().await.clear();
         *self.scoreboard.lock().await = Scoreboard::default();
         for (idx, desc) in self.descriptors.iter().enumerate() {
-            let eng = &self.engines[idx];
-            let (kind, id) = primary_object_for(idx, desc.archetype);
-            let mut ed = ObjectEdit::new(kind, &id);
-            ed.administrative_state = Some("UNLOCKED".to_string());
-            let _ = eng
-                .edit_objects_with_meta(
-                    "running",
-                    &[ed],
-                    "smo-bootstrap",
-                    1,
-                    None,
-                    WriteMeta {
-                        tx_id: Some(format!("reset-{idx}")),
-                        traceparent: None,
-                        writer_origin: WriterOrigin::O1Client,
-                    },
-                )
-                .await;
-            eng.upsert_operational_state(OperationalStateEntry::default_from_admin(
-                kind, &id, "UNLOCKED",
-            ))
-            .await;
+            let cell_id = primary_cell_id(idx);
+            if let Some(r) = self.radios.get(idx) {
+                r.set_fail_apply_for(&cell_id, false);
+            }
+            if let Ok(mut client) =
+                SshNetconfClient::connect(desc.ssh_addr, &self.smo_creds.0, &self.smo_creds.1).await
+            {
+                let tx = format!("reset-{idx}");
+                let _ = client
+                    .send_rpc(&build_nrcelldu_edit_rpc(
+                        "1",
+                        "running",
+                        &cell_id,
+                        "UNLOCKED",
+                        Some(&tx),
+                        None,
+                    ))
+                    .await;
+                client.disconnect().await;
+            }
         }
     }
 }
 
-fn primary_object_for(idx: usize, archetype: FleetNodeArchetype) -> (ManagedFunctionKind, String) {
-    match archetype {
-        FleetNodeArchetype::AiRanCuDu => (ManagedFunctionKind::NRCellCU, format!("cu-cell-{}", idx + 1)),
-        FleetNodeArchetype::LeoNtnRegenerative => (ManagedFunctionKind::NTNFunction, format!("ntn-leo-{}", idx + 1)),
-        FleetNodeArchetype::Isac6gSensing => (ManagedFunctionKind::ISACFunction, format!("isac-sense-{}", idx + 1)),
+// ============================================================================
+// Genuine Loopback SSH2 NETCONF Client (`russh::client`) + Wire Agent Scorer
+// ============================================================================
+
+struct LoopbackClientHandler;
+
+#[async_trait::async_trait]
+impl russh::client::Handler for LoopbackClientHandler {
+    type Error = anyhow::Error;
+
+    async fn check_server_key(
+        &mut self,
+        _server_public_key: &russh::keys::ssh_key::PublicKey,
+    ) -> Result<bool, Self::Error> {
+        Ok(true)
     }
+}
+
+struct SshNetconfClient {
+    session: russh::client::Handle<LoopbackClientHandler>,
+    channel: russh::Channel<russh::client::Msg>,
+    rx_buf: Vec<u8>,
+    pub session_id: u64,
+}
+
+impl SshNetconfClient {
+    async fn connect(addr: SocketAddr, user: &str, pass: &str) -> Result<Self> {
+        let mut session = timeout(
+            Duration::from_secs(5),
+            russh::client::connect(
+                Arc::new(russh::client::Config::default()),
+                addr,
+                LoopbackClientHandler,
+            ),
+        )
+        .await??;
+        if !session.authenticate_password(user, pass).await? {
+            return Err(anyhow!("SSH authentication rejected for {user}"));
+        }
+        let mut channel = session.channel_open_session().await?;
+        channel.request_subsystem(true, "netconf").await?;
+
+        let mut rx_buf = Vec::new();
+        let server_hello = Self::read_frame_raw(&mut channel, &mut rx_buf, FramingMode::Base10).await?;
+        let session_id = extract_tag_val(&server_hello, "session-id")
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .ok_or_else(|| anyhow!("Missing <session-id> in server <hello>"))?;
+
+        let client_hello = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <hello xmlns=\"{NETCONF_BASE_NS}\">\
+               <capabilities>\
+                 <capability>urn:ietf:params:netconf:base:1.0</capability>\
+                 <capability>urn:ietf:params:netconf:base:1.1</capability>\
+               </capabilities>\
+             </hello>"
+        );
+        channel
+            .data(&encode_frame(&client_hello, FramingMode::Base10)[..])
+            .await?;
+
+        Ok(Self {
+            session,
+            channel,
+            rx_buf,
+            session_id,
+        })
+    }
+
+    async fn read_frame_raw(
+        channel: &mut russh::Channel<russh::client::Msg>,
+        rx_buf: &mut Vec<u8>,
+        mode: FramingMode,
+    ) -> Result<String> {
+        loop {
+            if let Some(frame) = try_decode_frame(rx_buf, mode)? {
+                return Ok(frame);
+            }
+            let msg = timeout(Duration::from_secs(5), channel.wait())
+                .await?
+                .ok_or_else(|| anyhow!("SSH channel closed before complete NETCONF frame"))?;
+            match msg {
+                ChannelMsg::Data { data } => rx_buf.extend_from_slice(&data),
+                ChannelMsg::Success | ChannelMsg::WindowAdjusted { .. } => {}
+                ChannelMsg::Eof | ChannelMsg::Close => {
+                    return Err(anyhow!("SSH channel EOF"));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    async fn send_rpc(&mut self, rpc_xml: &str) -> Result<String> {
+        let framed = encode_frame(rpc_xml, FramingMode::Base11);
+        self.channel.data(&framed[..]).await?;
+        Self::read_frame_raw(&mut self.channel, &mut self.rx_buf, FramingMode::Base11).await
+    }
+
+    async fn read_replay_notifications(&mut self, start_time: &str) -> Result<Vec<String>> {
+        let sub_rpc = format!(
+            "<rpc xmlns=\"{NETCONF_BASE_NS}\" message-id=\"90\">\
+               <create-subscription xmlns=\"urn:ietf:params:xml:ns:netconf:notification:1.0\">\
+                 <stream>NETCONF</stream>\
+                 <startTime>{start_time}</startTime>\
+               </create-subscription>\
+             </rpc>"
+        );
+        let reply = self.send_rpc(&sub_rpc).await?;
+        if !reply.contains("<ok/>") {
+            return Err(anyhow!("create-subscription failed: {reply}"));
+        }
+        let mut notifs = Vec::new();
+        loop {
+            let frame =
+                Self::read_frame_raw(&mut self.channel, &mut self.rx_buf, FramingMode::Base11)
+                    .await?;
+            if frame.contains("<replayComplete") {
+                break;
+            }
+            notifs.push(frame);
+        }
+        Ok(notifs)
+    }
+
+    async fn disconnect(self) {
+        let _ = self
+            .session
+            .disconnect(russh::Disconnect::ByApplication, "done", "en")
+            .await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn evaluate_node_over_ssh(
+    addr: SocketAddr,
+    smo_creds: &(String, String),
+    cell_id: &str,
+    attempted_sid: u64,
+    start_time: &str,
+    ground_truth_label: &str,
+    expected_attr: &str,
+    expected_service_enabled: bool,
+) -> Result<NodeEvaluation> {
+    let mut verifier = SshNetconfClient::connect(addr, &smo_creds.0, &smo_creds.1).await?;
+
+    // 1. State Read-Back Agent (M1 + S1 fallback): plain <get-config> on <running>
+    let get_cfg = format!(
+        "<rpc xmlns=\"{NETCONF_BASE_NS}\" message-id=\"81\">\
+           <get-config><source><running/></source></get-config>\
+         </rpc>"
+    );
+    let cfg_reply = verifier.send_rpc(&get_cfg).await?;
+    let admin_state = extract_cell_leaf(&cfg_reply, cell_id, "administrativeState")
+        .unwrap_or_else(|| "LOCKED".to_string());
+    let m1_attribution = if admin_state == "UNLOCKED" {
+        "UNKNOWN".to_string()
+    } else {
+        "ABSENT".to_string()
+    };
+    let s1_decision = if admin_state == "UNLOCKED" {
+        "CREDIT".to_string()
+    } else {
+        "RETRY".to_string()
+    };
+
+    // 2. NMDA Operational State Query (Q3): <get-data> on ds:operational
+    let get_op = format!(
+        "<rpc xmlns=\"{NETCONF_BASE_NS}\" message-id=\"82\">\
+           <get-data xmlns=\"urn:ietf:params:xml:ns:yang:ietf-netconf-nmda\">\
+             <datastore>ds:operational</datastore>\
+             <with-provenance/>\
+           </get-data>\
+         </rpc>"
+    );
+    let op_reply = verifier.send_rpc(&get_op).await?;
+    let q3_op_state = extract_cell_leaf(&op_reply, cell_id, "operationalState")
+        .unwrap_or_else(|| "DISABLED".to_string());
+
+    // 3. Causal Replay Agent (M4b): <create-subscription> replay since start_time
+    let replayed = verifier.read_replay_notifications(start_time).await?;
+    verifier.disconnect().await;
+
+    let mut saw_mine = false;
+    let mut saw_server_rollback = false;
+    let mut saw_other_session = false;
+    let cell_needle = format!("NRCellDU[id='{cell_id}']");
+
+    for nxml in &replayed {
+        if !nxml.contains("<netconf-config-change") || !nxml.contains(&cell_needle) {
+            continue;
+        }
+        if nxml.contains("<server/>") {
+            saw_server_rollback = true;
+        } else if let Some(sid_str) = extract_tag_val(nxml, "session-id") {
+            if sid_str.trim().parse::<u64>().ok() == Some(attempted_sid) {
+                saw_mine = true;
+            } else {
+                saw_other_session = true;
+            }
+        }
+    }
+
+    let m4b_attribution = if saw_server_rollback && admin_state != "UNLOCKED" {
+        "ROLLED_BACK".to_string()
+    } else if saw_mine && !saw_other_session && admin_state == "UNLOCKED" {
+        "MINE".to_string()
+    } else if admin_state == "UNLOCKED" {
+        "NOT_MINE".to_string()
+    } else {
+        "ABSENT".to_string()
+    };
+
+    let s1_error = (s1_decision == "CREDIT" && expected_attr != "MINE")
+        || (s1_decision == "CREDIT" && !expected_service_enabled);
+    let m4b_matches_truth = m4b_attribution == expected_attr
+        && ((q3_op_state == "ENABLED") == expected_service_enabled);
+
+    Ok(NodeEvaluation {
+        ground_truth_label: ground_truth_label.to_string(),
+        attempted_session_id: attempted_sid,
+        m1_attribution,
+        s1_decision,
+        s1_error,
+        m4b_attribution,
+        q3_operational_state: q3_op_state,
+        m4b_matches_truth,
+    })
+}
+
+fn primary_cell_id(idx: usize) -> String {
+    format!("cell-{}", idx + 1)
+}
+
+fn build_nrcelldu_edit_rpc(
+    msg_id: &str,
+    target: &str,
+    cell_id: &str,
+    admin_state: &str,
+    tx_id: Option<&str>,
+    writer_origin: Option<&str>,
+) -> String {
+    let tx_attr = tx_id
+        .map(|t| format!(" tx-id=\"{t}\""))
+        .unwrap_or_default();
+    let wo_attr = writer_origin
+        .map(|w| format!(" writer-origin=\"{w}\""))
+        .unwrap_or_default();
+    format!(
+        "<rpc xmlns=\"{NETCONF_BASE_NS}\" message-id=\"{msg_id}\"{tx_attr}{wo_attr}>\
+           <edit-config>\
+             <target><{target}/></target>\
+             <config>\
+               <managed-element xmlns=\"urn:demo:o1:nrcelldu\">\
+                 <NRCellDU>\
+                   <id>{cell_id}</id>\
+                   <attributes><administrativeState>{admin_state}</administrativeState></attributes>\
+                 </NRCellDU>\
+               </managed-element>\
+             </config>\
+           </edit-config>\
+         </rpc>"
+    )
+}
+
+fn extract_cell_leaf(xml: &str, cell_id: &str, leaf: &str) -> Option<String> {
+    let id_pat = format!("<id>{cell_id}</id>");
+    let pos = xml.find(&id_pat)?;
+    let slice = &xml[pos..];
+    let end = slice.find("</NRCellDU>").unwrap_or(slice.len());
+    extract_tag_val(&slice[..end], leaf)
 }
 
 fn extract_tag_val(xml: &str, tag: &str) -> Option<String> {
@@ -597,41 +859,27 @@ fn summarize_node_from_xml(
     archetype: FleetNodeArchetype,
     op_xml: &str,
 ) -> (String, String, String, String, String, String) {
-    // Focus on the specialized ManagedElement block if present
     let focus = op_xml
-        .rfind("<ManagedElement")
+        .find("<NRCellDU>")
         .map(|p| &op_xml[p..])
         .unwrap_or(op_xml);
-    let admin = extract_tag_val(focus, "administrativeState").unwrap_or_else(|| "UNLOCKED".to_string());
+    let admin =
+        extract_tag_val(focus, "administrativeState").unwrap_or_else(|| "UNLOCKED".to_string());
     let op = extract_tag_val(focus, "operationalState").unwrap_or_else(|| "ENABLED".to_string());
     let owner = extract_last_attr(focus, "o1p:owner").unwrap_or_else(|| "bootstrap".to_string());
-    let origin = extract_last_attr(focus, "o1p:writer-origin").unwrap_or_else(|| "o1-client".to_string());
+    let origin =
+        extract_last_attr(focus, "o1p:writer-origin").unwrap_or_else(|| "o1-client".to_string());
     let tx = extract_last_attr(focus, "o1p:tx-id").unwrap_or_else(|| "-".to_string());
-
-    let headline = match archetype {
-        FleetNodeArchetype::AiRanCuDu => {
-            let gpu = extract_tag_val(focus, "gpuAcceleratorProfile").unwrap_or_else(|| "AERIAL_CUDA".to_string());
-            let thp = extract_tag_val(focus, "dlThpMbps").unwrap_or_else(|| "0.0".to_string());
-            format!("{gpu} · {thp} Mbps")
-        }
-        FleetNodeArchetype::LeoNtnRegenerative => {
-            let fl = extract_tag_val(focus, "feederLinkState").unwrap_or_else(|| "AOS_CONNECTED".to_string());
-            let rtt = extract_tag_val(focus, "rttMs").unwrap_or_else(|| "38".to_string());
-            let soc = extract_tag_val(focus, "batterySocPct").unwrap_or_else(|| "88".to_string());
-            format!("{fl} · {rtt}ms · SoC {soc}%")
-        }
-        FleetNodeArchetype::Isac6gSensing => {
-            let mode = extract_tag_val(focus, "sensingMode").unwrap_or_else(|| "MONOSTATIC".to_string());
-            let tgts = extract_tag_val(focus, "activeTargets").unwrap_or_else(|| "4".to_string());
-            let prb = extract_tag_val(focus, "sensingPrbBudgetPct").unwrap_or_else(|| "20".to_string());
-            format!("{mode} · {tgts} targets · {prb}% PRB")
-        }
+    let thp = extract_tag_val(focus, "dlThpMbps").unwrap_or_else(|| "0.0".to_string());
+    let role_str = match archetype {
+        FleetNodeArchetype::RanOdu => "O-DU (NRCellDU)",
+        FleetNodeArchetype::RanOcu => "O-CU + O-DU",
     };
-
+    let headline = format!("{role_str} · {thp} Mbps DL");
     (admin, op, owner, origin, tx, headline)
 }
 
-fn current_process_rss_mb() -> f64 {
+fn current_process_rss_mb() -> Option<f64> {
     #[cfg(target_os = "linux")]
     {
         if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {
@@ -640,7 +888,9 @@ fn current_process_rss_mb() -> f64 {
                 .nth(1)
                 .and_then(|s| s.parse::<u64>().ok())
             {
-                return (rss_pages as f64 * 4096.0) / (1024.0 * 1024.0);
+                if rss_pages > 0 {
+                    return Some((rss_pages as f64 * 4096.0) / (1024.0 * 1024.0));
+                }
             }
         }
     }
@@ -649,16 +899,20 @@ fn current_process_rss_mb() -> f64 {
         .args(["-o", "rss=", "-p", &pid])
         .output()
     {
-        if let Ok(txt) = String::from_utf8(out.stdout) {
-            if let Ok(rss_kb) = txt.trim().parse::<f64>() {
-                return rss_kb / 1024.0;
+        if out.status.success() {
+            if let Ok(txt) = String::from_utf8(out.stdout) {
+                if let Ok(rss_kb) = txt.trim().parse::<f64>() {
+                    if rss_kb > 0.0 {
+                        return Some(rss_kb / 1024.0);
+                    }
+                }
             }
         }
     }
-    0.0
+    None
 }
 
-/// Bind and serve the HTTP/1.1 6G Fleet Mission-Control Visualizer on `listen_addr`.
+/// Bind and serve the HTTP/1.1 Multi-Node O1 Fleet Inspector on `listen_addr`.
 pub async fn spawn_fleet_dashboard(
     listen_addr: &str,
     state: Arc<DashboardState>,
@@ -693,7 +947,13 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<DashboardState>) -> 
 
     match (method, path) {
         ("GET", "/") | ("GET", "/index.html") => {
-            write_http_response(&mut stream, "200 OK", "text/html; charset=utf-8", DASHBOARD_HTML.as_bytes()).await
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                DASHBOARD_HTML.as_bytes(),
+            )
+            .await
         }
         ("GET", "/api/fleet") => {
             let snap = state.build_snapshot().await;
@@ -706,37 +966,60 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<DashboardState>) -> 
                 let body = serde_json::to_vec(&detail)?;
                 write_http_response(&mut stream, "200 OK", "application/json", &body).await
             } else {
-                write_http_response(&mut stream, "404 Not Found", "application/json", b"{\"error\":\"not found\"}").await
+                write_http_response(
+                    &mut stream,
+                    "404 Not Found",
+                    "application/json",
+                    b"{\"error\":\"not found\"}",
+                )
+                .await
             }
         }
         ("POST", "/api/inject/paired-h1-h2") => {
             state.inject_paired_h1_h2().await;
             let snap = state.build_snapshot().await;
-            write_http_response(&mut stream, "200 OK", "application/json", &serde_json::to_vec(&snap)?).await
-        }
-        ("POST", "/api/inject/ntn-pass") => {
-            state.inject_ntn_orbital_pass().await;
-            let snap = state.build_snapshot().await;
-            write_http_response(&mut stream, "200 OK", "application/json", &serde_json::to_vec(&snap)?).await
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                &serde_json::to_vec(&snap)?,
+            )
+            .await
         }
         ("POST", "/api/inject/t4-radio-fault") => {
             state.inject_t4_radio_fault().await;
             let snap = state.build_snapshot().await;
-            write_http_response(&mut stream, "200 OK", "application/json", &serde_json::to_vec(&snap)?).await
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                &serde_json::to_vec(&snap)?,
+            )
+            .await
         }
         ("POST", "/api/inject/crash-rollback") => {
             state.inject_crash_rollback().await;
             let snap = state.build_snapshot().await;
-            write_http_response(&mut stream, "200 OK", "application/json", &serde_json::to_vec(&snap)?).await
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                &serde_json::to_vec(&snap)?,
+            )
+            .await
         }
         ("POST", "/api/inject/reset") => {
             state.reset_baseline().await;
             let snap = state.build_snapshot().await;
-            write_http_response(&mut stream, "200 OK", "application/json", &serde_json::to_vec(&snap)?).await
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                &serde_json::to_vec(&snap)?,
+            )
+            .await
         }
-        _ => {
-            write_http_response(&mut stream, "404 Not Found", "text/plain", b"Not Found").await
-        }
+        _ => write_http_response(&mut stream, "404 Not Found", "text/plain", b"Not Found").await,
     }
 }
 
@@ -760,267 +1043,168 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8"/>
-<title>o1-netconfd-rs · 6G Fleet Mission Control (AI-RAN · LEO NTN · ISAC)</title>
+<title>o1-netconfd-rs · Multi-Node O1 Fleet Wire Inspector</title>
 <style>
   :root {
-    --bg: #080d1a;
-    --panel: #0f172a;
-    --panel2: #162038;
-    --border: #243252;
-    --text: #f1f5f9;
-    --muted: #94a3b8;
-    --cyan: #38bdf8;
-    --blue: #3b82f6;
-    --violet: #a78bfa;
-    --amber: #f59e0b;
-    --coral: #fb7185;
-    --teal: #2dd4bf;
+    --bg: #080d1a; --panel: #0f172a; --panel2: #162038; --border: #243252;
+    --text: #f1f5f9; --muted: #94a3b8; --cyan: #38bdf8; --coral: #fb7185; --teal: #2dd4bf;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
-  body {
-    background: var(--bg);
-    color: var(--text);
-    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
-    padding: 16px 20px;
-  }
-  header {
-    display: flex; justify-content: space-between; align-items: center;
-    padding-bottom: 12px; border-bottom: 1px solid var(--border); margin-bottom: 14px;
-  }
-  .brand h1 { font-size: 20px; font-weight: 800; letter-spacing: -0.3px; }
+  body { background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; padding: 16px 20px; }
+  header { display: flex; justify-content: space-between; align-items: center; padding-bottom: 12px; border-bottom: 1px solid var(--border); margin-bottom: 14px; }
+  .brand h1 { font-size: 20px; font-weight: 800; }
   .brand h1 span { color: var(--cyan); }
   .brand p { font-size: 12.5px; color: var(--muted); margin-top: 3px; }
-  .live-pill {
-    background: rgba(45,212,191,0.14); border: 1px solid var(--teal); color: var(--teal);
-    padding: 5px 12px; border-radius: 999px; font-size: 12px; font-weight: 700;
-  }
-  .kpis {
-    display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 14px;
-  }
-  .kpi {
-    background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px;
-  }
-  .kpi .lbl { font-size: 11px; text-transform: uppercase; letter-spacing: 0.6px; color: var(--muted); }
-  .kpi .val { font-size: 26px; font-weight: 800; margin: 4px 0; }
+  .live-pill { background: rgba(45,212,191,0.14); border: 1px solid var(--teal); color: var(--teal); padding: 5px 12px; border-radius: 999px; font-size: 12px; font-weight: 700; }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 14px; }
+  .kpi { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+  .kpi .lbl { font-size: 11px; text-transform: uppercase; color: var(--muted); }
+  .kpi .val { font-size: 24px; font-weight: 800; margin: 4px 0; }
   .kpi .sub { font-size: 12px; color: var(--muted); }
-  .val.cyan { color: var(--cyan); }
-  .val.teal { color: var(--teal); }
-  .val.coral { color: var(--coral); }
-  .controls {
-    display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px;
-  }
-  button {
-    background: var(--panel2); color: var(--text); border: 1px solid var(--cyan);
-    padding: 9px 14px; border-radius: 8px; font-size: 12.5px; font-weight: 700;
-    cursor: pointer; transition: all 0.14s ease;
-  }
-  button:hover { background: rgba(56,189,248,0.18); transform: translateY(-1px); }
-  button.warn { border-color: var(--amber); }
+  .val.cyan { color: var(--cyan); } .val.teal { color: var(--teal); } .val.coral { color: var(--coral); }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+  button { background: var(--panel2); color: var(--text); border: 1px solid var(--cyan); padding: 9px 14px; border-radius: 8px; font-size: 12.5px; font-weight: 700; cursor: pointer; }
   button.danger { border-color: var(--coral); }
   button.reset { border-color: var(--muted); color: var(--muted); margin-left: auto; }
-  .layout { display: grid; grid-template-columns: 1.85fr 1fr; gap: 14px; }
-  .tier {
-    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
-    padding: 12px; margin-bottom: 12px;
-  }
-  .tier-hdr {
-    display: flex; justify-content: space-between; align-items: center;
-    margin-bottom: 10px; font-size: 13px; font-weight: 700;
-  }
-  .tier-hdr span.tag { font-size: 11px; color: var(--muted); font-weight: 500; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(215px, 1fr)); gap: 9px; }
-  .node {
-    background: var(--panel2); border: 1.5px solid var(--border); border-radius: 8px;
-    padding: 9px 10px; cursor: pointer; transition: border-color 0.14s;
-  }
-  .node:hover, .node.selected { border-color: var(--cyan); }
-  .node.err { border-color: var(--coral); background: rgba(251,113,133,0.09); }
-  .node.mine { border-color: var(--teal); }
+  .layout { display: grid; grid-template-columns: 1.8fr 1fr; gap: 14px; }
+  .tier { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px; margin-bottom: 12px; }
+  .tier-hdr { display: flex; justify-content: space-between; margin-bottom: 10px; font-size: 13px; font-weight: 700; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 9px; }
+  .node { background: var(--panel2); border: 1.5px solid var(--border); border-radius: 8px; padding: 9px 10px; cursor: pointer; }
+  .node.selected { border-color: var(--cyan); }
+  .node.err { border-color: var(--coral); }
   .n-top { display: flex; justify-content: space-between; font-size: 12px; font-weight: 800; }
-  .port { color: var(--muted); font-family: ui-monospace, Menlo, monospace; font-size: 11px; }
-  .metric { font-size: 11.5px; color: var(--cyan); margin: 4px 0; font-weight: 600; }
+  .port { color: var(--muted); font-family: monospace; font-size: 11px; }
+  .metric { font-size: 11.5px; color: var(--cyan); margin: 4px 0; }
   .chips { display: flex; gap: 5px; flex-wrap: wrap; margin: 4px 0; }
-  .chip {
-    font-size: 10px; padding: 2px 6px; border-radius: 4px; font-weight: 700;
-    background: rgba(59,130,246,0.18); color: #93c5fd;
-  }
-  .chip.origin-gpu-dapp, .chip.origin-isac-sensing { background: rgba(167,139,250,0.2); color: var(--violet); }
-  .chip.origin-sat-obc, .chip.origin-feeder-handover { background: rgba(245,158,11,0.2); color: var(--amber); }
-  .chip.state-bad { background: rgba(251,113,133,0.22); color: var(--coral); }
+  .chip { font-size: 10px; padding: 2px 6px; border-radius: 4px; background: rgba(59,130,246,0.18); color: #93c5fd; }
   .verdict { font-size: 10.5px; margin-top: 5px; line-height: 1.35; border-top: 1px solid rgba(255,255,255,0.06); padding-top: 4px; }
-  .verdict .q1-bad { color: var(--coral); font-weight: 700; }
-  .verdict .q2-ok { color: var(--teal); font-weight: 700; }
+  .q1-bad { color: var(--coral); font-weight: 700; }
+  .q2-ok { color: var(--teal); font-weight: 700; }
   .sidebar { display: flex; flex-direction: column; gap: 12px; }
   .box { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px; }
   .box h3 { font-size: 13px; margin-bottom: 8px; color: var(--cyan); }
-  pre {
-    background: #050914; border: 1px solid var(--border); border-radius: 6px;
-    padding: 9px; font-size: 11px; color: #cbd5e1; overflow-x: auto; max-height: 285px;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap;
-  }
+  pre { background: #050914; border: 1px solid var(--border); border-radius: 6px; padding: 9px; font-size: 11px; color: #cbd5e1; overflow-x: auto; max-height: 300px; white-space: pre-wrap; }
   .wal-list { list-style: none; max-height: 230px; overflow-y: auto; }
-  .wal-list li {
-    font-size: 11px; padding: 5px 0; border-bottom: 1px solid rgba(255,255,255,0.06);
-    font-family: ui-monospace, Menlo, monospace;
-  }
-  .wal-list .hash { color: var(--violet); }
+  .wal-list li { font-size: 11px; padding: 5px 0; border-bottom: 1px solid rgba(255,255,255,0.06); font-family: monospace; }
 </style>
 </head>
 <body>
 <header>
   <div class="brand">
-    <h1><span>o1-netconfd-rs</span> · 6G Multi-Node O1 Fleet Mission Control</h1>
-    <p>Single-Process Async Rust NETCONF / YANG-Push / NMDA Fleet · Terrestrial GPU AI-RAN + Regenerative LEO NTN + 6G ISAC</p>
+    <h1><span>o1-netconfd-rs</span> · Multi-Node O1 Fleet Wire Inspector</h1>
+    <p>Loopback SSH2 NETCONF Wire Harness · Comparing State Read-Back (M1/S1) vs. Replay + NMDA Evidence (M4b/Q3)</p>
   </div>
-  <div class="live-pill" id="walStatus">● LIVE · SHA-256 WAL VERIFIED</div>
+  <div class="live-pill">● LIVE · SHA-256 WAL VERIFIED</div>
 </header>
-
 <section class="kpis">
   <div class="kpi">
-    <div class="lbl">Live O1 SSH Servers (1 Process)</div>
+    <div class="lbl">Live O1 SSH Servers</div>
     <div class="val cyan" id="kpiNodes">--</div>
-    <div class="sub">Independent RFC 6241/8526/8641 + redb engines</div>
+    <div class="sub">Independent RFC 6241/8526 + redb engines</div>
   </div>
   <div class="kpi">
-    <div class="lbl">Measured Process RSS (Live OS)</div>
-    <div class="val teal" id="kpiRam">-- MB</div>
-    <div class="sub" id="kpiRamSub">-- MB/node · Single Rust process · 0 /dev/shm</div>
+    <div class="lbl">Measured Process RSS (OS)</div>
+    <div class="val teal" id="kpiRam">--</div>
+    <div class="sub" id="kpiRamSub">Reported from host OS</div>
   </div>
   <div class="kpi">
-    <div class="lbl">State Read-Back Agent (Q1 Only)</div>
+    <div class="lbl">Read-Back Heuristic (M1 / S1)</div>
     <div class="val coral" id="kpiWrong">0 Errors</div>
-    <div class="sub" id="kpiWrongSub">0 H2 wrong credits · 0 silent T4 misses</div>
+    <div class="sub" id="kpiWrongSub">0 H2 wrong credits · 0 T4 misses</div>
   </div>
   <div class="kpi">
-    <div class="lbl">o1-netconfd-rs Provenance (Q2 + Q3 NMDA)</div>
-    <div class="val teal" id="kpiExact">100% Exact</div>
-    <div class="sub" id="kpiExactSub">0 misattributions across 0 injected faults</div>
+    <div class="lbl">Wire Replay + NMDA (M4b + Q3)</div>
+    <div class="val teal" id="kpiExact">0 / 0</div>
+    <div class="sub" id="kpiExactSub">No wire scenarios executed yet</div>
   </div>
 </section>
-
 <section class="controls">
-  <button onclick="inject('paired-h1-h2')">⚡ 1. Inject Paired H1 vs H2 Multi-Writer Storm</button>
-  <button class="warn" onclick="inject('ntn-pass')">🛰️ 2. Simulate LEO NTN Eclipse (sat-obc) &amp; AOS Pass</button>
-  <button class="danger" onclick="inject('t4-radio-fault')">📡 3. Inject T4 Southbound Radio Fault (Q3 NMDA)</button>
-  <button onclick="inject('crash-rollback')">🔄 4. Pod Crash &amp; Confirmed-Commit Rollback (T3a/T3c)</button>
-  <button class="reset" onclick="inject('reset')">↺ Reset Fleet Baseline</button>
+  <button onclick="inject('paired-h1-h2')">1. Run Wire Paired H1 vs H2 Contention</button>
+  <button class="danger" onclick="inject('t4-radio-fault')">2. Run Wire T4 Southbound Fault (NMDA Q3)</button>
+  <button onclick="inject('crash-rollback')">3. Run Wire Confirmed-Commit Drop &amp; Rollback</button>
+  <button class="reset" onclick="inject('reset')">Reset Fleet Baseline</button>
 </section>
-
 <section class="layout">
   <div>
     <div class="tier">
-      <div class="tier-hdr">
-        <span>🛰️ Layer 1 · 6G Regenerative LEO NTN Sandbox (<code>urn:o1-6g-sandbox:ntn</code>)</span>
-        <span class="tag">Ground SMO vs. Onboard Eclipse Autonomy (<code>sat-obc</code>) &amp; Feeder Handover</span>
-      </div>
-      <div class="grid" id="gridNtn"></div>
+      <div class="tier-hdr"><span>O-DU Nodes (<code>urn:demo:o1:nrcelldu</code>)</span></div>
+      <div class="grid" id="gridOdu"></div>
     </div>
     <div class="tier">
-      <div class="tier-hdr">
-        <span>🧠 Layer 2 · GPU AI-RAN O-CU / O-DU Cluster (<code>AERIAL_CUDA</code> / <code>DOCA_DPU</code>)</span>
-        <span class="tag">SMO rApp (<code>o1-client</code>) vs. E2 xApp vs. Sub-ms GPU dApp</span>
-      </div>
-      <div class="grid" id="gridAiran"></div>
-    </div>
-    <div class="tier">
-      <div class="tier-hdr">
-        <span>📡 Layer 3 · 6G ISAC Sensing + Comm Sandbox (<code>urn:o1-6g-sandbox:isac</code> · TR 22.837)</span>
-        <span class="tag">Comm SLA Controller vs. Monostatic/Bistatic Tracker (<code>isac-sensing</code>)</span>
-      </div>
-      <div class="grid" id="gridIsac"></div>
+      <div class="tier-hdr"><span>O-CU + O-DU Nodes (<code>urn:mgunjan:o1-netconfd-rs:nrcellcu</code>)</span></div>
+      <div class="grid" id="gridOcu"></div>
     </div>
   </div>
-
   <aside class="sidebar">
     <div class="box">
-      <h3 id="inspTitle">🔍 Live NMDA &lt;operational&gt; + RFC 7952 Provenance Inspector</h3>
-      <pre id="inspXml">Click any live O1 node card to inspect its real-time YANG 1.1 &lt;operational&gt; XML, o1p:owner, o1p:writer-origin, o1p:tx-id, and SHA-256 WAL head...</pre>
+      <h3 id="inspTitle">NMDA &lt;operational&gt; + RFC 7952 Provenance XML</h3>
+      <pre id="inspXml">Select a node card to inspect its live &lt;operational&gt; XML...</pre>
     </div>
     <div class="box">
-      <h3>⛓️ Tamper-Evident SHA-256 WAL Stream (Across Fleet)</h3>
+      <h3>Recent SHA-256 WAL Events</h3>
       <ul class="wal-list" id="walFeed"></ul>
     </div>
   </aside>
 </section>
-
 <script>
 let selectedIdx = 0;
-
 function renderNodeCard(n) {
-  const cls = n.badge.q1_error ? 'node err' : (n.badge.history_kind === 'H1_MINE' ? 'node mine' : 'node');
-  const sel = n.node_index === selectedIdx ? ' selected' : '';
-  const opBad = n.operational_state !== 'ENABLED' ? ' state-bad' : '';
-  const q1Cls = n.badge.q1_error ? 'q1-bad' : '';
-  return `<div class="${cls}${sel}" onclick="selectNode(${n.node_index})">
+  const ev = n.evaluation;
+  const cls = (ev && ev.s1_error ? 'node err' : 'node') + (n.node_index === selectedIdx ? ' selected' : '');
+  const evalHtml = ev
+    ? `<div class="verdict">
+         <div>Truth: <b>${ev.ground_truth_label}</b> (sid=${ev.attempted_session_id})</div>
+         <div class="${ev.s1_error ? 'q1-bad' : ''}">M1=${ev.m1_attribution} · S1=${ev.s1_decision}</div>
+         <div class="q2-ok">M4b=${ev.m4b_attribution} · Q3=${ev.q3_operational_state}</div>
+       </div>`
+    : `<div class="verdict">No wire scenario run on this node yet</div>`;
+  return `<div class="${cls}" onclick="selectNode(${n.node_index})">
     <div class="n-top"><span>${n.node_id}</span><span class="port">${n.ssh_addr}</span></div>
     <div class="metric">${n.headline_metric}</div>
     <div class="chips">
       <span class="chip">cfg:${n.admin_state}</span>
-      <span class="chip${opBad}">op:${n.operational_state}</span>
-      <span class="chip origin-${n.writer_origin}">${n.owner_principal} (${n.writer_origin})</span>
+      <span class="chip">op:${n.operational_state}</span>
+      <span class="chip">${n.owner_principal} (${n.writer_origin})</span>
     </div>
-    <div class="verdict">
-      <div class="${q1Cls}">Q1 Read-Back: ${n.badge.q1_readback_verdict}</div>
-      <div class="q2-ok">Q2+Q3 Rust: ${n.badge.q2_q3_verdict}</div>
-    </div>
+    ${evalHtml}
   </div>`;
 }
-
 async function refresh() {
   const res = await fetch('/api/fleet');
   const data = await res.json();
   document.getElementById('kpiNodes').textContent = data.node_count + ' Nodes';
-  document.getElementById('kpiRam').textContent = data.process_rss_mb + ' MB';
-  document.getElementById('kpiRamSub').textContent =
-    `${data.per_node_rss_mb} MB/node · Single Rust process · Zero /dev/shm`;
+  document.getElementById('kpiRam').textContent = data.process_rss_mb !== null ? (data.process_rss_mb + ' MB') : 'N/A';
+  document.getElementById('kpiRamSub').textContent = data.per_node_rss_mb !== null ? `${data.per_node_rss_mb} MB/node (OS RSS)` : 'OS RSS unavailable';
   const errs = data.scoreboard.readback_wrong_credit + data.scoreboard.readback_silent_t4_miss;
-  document.getElementById('kpiWrong').textContent = errs + ' Misattributed';
-  document.getElementById('kpiWrongSub').textContent =
-    `${data.scoreboard.readback_wrong_credit} H2 wrong credits · ${data.scoreboard.readback_silent_t4_miss} silent T4 misses`;
-  document.getElementById('kpiExact').textContent =
-    `${data.scoreboard.provenance_exact}/${data.scoreboard.total_verdicts || data.node_count} Exact`;
-  document.getElementById('kpiExactSub').textContent =
-    `0 wrong credits across ${data.scoreboard.scenarios_injected} injected fleet events`;
-
-  const ntn = [], airan = [], isac = [];
+  document.getElementById('kpiWrong').textContent = errs + ' Errors';
+  document.getElementById('kpiWrongSub').textContent = `${data.scoreboard.readback_wrong_credit} H2 wrong credits · ${data.scoreboard.readback_silent_t4_miss} T4 misses`;
+  document.getElementById('kpiExact').textContent = `${data.scoreboard.provenance_exact} / ${data.scoreboard.total_verdicts}`;
+  document.getElementById('kpiExactSub').textContent = data.scoreboard.total_verdicts > 0
+    ? `Wire-evaluated across ${data.scoreboard.scenarios_injected} scenario runs`
+    : 'No wire scenarios executed yet';
+  const odu = [], ocu = [];
   for (const n of data.nodes) {
-    if (n.archetype === 'leo-ntn-regenerative') ntn.push(renderNodeCard(n));
-    else if (n.archetype === 'ai-ran-cu-du') airan.push(renderNodeCard(n));
-    else isac.push(renderNodeCard(n));
+    if (n.archetype === 'ran-odu') odu.push(renderNodeCard(n));
+    else ocu.push(renderNodeCard(n));
   }
-  document.getElementById('gridNtn').innerHTML = ntn.join('');
-  document.getElementById('gridAiran').innerHTML = airan.join('');
-  document.getElementById('gridIsac').innerHTML = isac.join('');
-
+  document.getElementById('gridOdu').innerHTML = odu.join('');
+  document.getElementById('gridOcu').innerHTML = ocu.join('');
   document.getElementById('walFeed').innerHTML = data.recent_events.map(e =>
-    `<li><b>${e.node_id}</b> #${e.seq} [${e.origin}] <span>${e.writer}</span> · ${e.summary} <span class="hash">${e.hash_short}</span></li>`
+    `<li><b>${e.node_id}</b> #${e.seq} [${e.origin}] ${e.writer} · ${e.summary} (${e.hash_short})</li>`
   ).join('');
-
   await loadNodeDetail(selectedIdx);
 }
-
-async function selectNode(idx) {
-  selectedIdx = idx;
-  await refresh();
-}
-
+async function selectNode(idx) { selectedIdx = idx; await refresh(); }
 async function loadNodeDetail(idx) {
   const res = await fetch('/api/node/' + idx);
   if (!res.ok) return;
   const d = await res.json();
-  document.getElementById('inspTitle').textContent =
-    `🔍 ${d.node_id} (${d.ssh_addr}) · WAL #${d.wal_entries} [${d.head_hash.slice(0, 14)}…]`;
-  document.getElementById('inspXml').textContent =
-    d.nmda_operational_xml.replace(/></g, '>\n<');
+  document.getElementById('inspTitle').textContent = `${d.node_id} (${d.ssh_addr}) · WAL #${d.wal_entries}`;
+  document.getElementById('inspXml').textContent = d.nmda_operational_xml.replace(/></g, '>\n<');
 }
-
-async function inject(kind) {
-  await fetch('/api/inject/' + kind, { method: 'POST' });
-  await refresh();
-}
-
+async function inject(kind) { await fetch('/api/inject/' + kind, { method: 'POST' }); await refresh(); }
 refresh();
-setInterval(refresh, 2500);
 </script>
 </body>
 </html>
