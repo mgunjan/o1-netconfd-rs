@@ -4,6 +4,7 @@
 //! + SPIFFE NACM (`RFC 7589`/`8071`/`8341`), and a two-phase NMDA `<operational>` southbound radio bus
 //! across Terrestrial O-RAN, GPU AI-RAN (`O-CU`/`O-DU`), 6G Regenerative NTN, and 6G ISAC.
 
+pub mod dashboard;
 pub mod datastore;
 pub mod fault_proxy;
 pub mod framing;

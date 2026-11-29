@@ -151,5 +151,43 @@ async fn v05_fleet_simulator_spawns_heterogeneous_airan_ntn_isac_constellation()
         assert!(eng.validate_datastore("running").await.is_ok());
         assert!(eng.verify_audit_chain().await.valid);
     }
+
+    // Verify Live HTTP 6G Fleet Mission-Control Visualizer (#20) serves UI + live fault injectors!
+    let dash_state =
+        o1_netconfd_rs::dashboard::DashboardState::new(fleet.nodes.clone(), fleet.engines().to_vec());
+    let (dash_addr, dash_task) =
+        o1_netconfd_rs::dashboard::spawn_fleet_dashboard("127.0.0.1:0", dash_state)
+            .await
+            .unwrap();
+
+    let http_req = |method: &'static str, path: &'static str| async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::TcpStream::connect(dash_addr).await.unwrap();
+        let raw = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        s.write_all(raw.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).await.unwrap();
+        String::from_utf8(out).unwrap()
+    };
+
+    let html = http_req("GET", "/").await;
+    assert!(html.contains("200 OK"));
+    assert!(html.contains("6G Multi-Node O1 Fleet Mission Control"));
+
+    let h1h2 = http_req("POST", "/api/inject/paired-h1-h2").await;
+    assert!(h1h2.contains("\"readback_wrong_credit\":3"));
+    assert!(h1h2.contains("\"provenance_exact\":6"));
+
+    let ntn_pass = http_req("POST", "/api/inject/ntn-pass").await;
+    assert!(ntn_pass.contains("NTN_OBC_ECLIPSE"));
+
+    let t4 = http_req("POST", "/api/inject/t4-radio-fault").await;
+    assert!(t4.contains("\"readback_silent_t4_miss\":4"));
+
+    let detail = http_req("GET", "/api/node/1").await;
+    assert!(detail.contains("NTNFunction"));
+    assert!(detail.contains("\"chain_valid\":true"));
+
+    dash_task.abort();
     fleet.shutdown();
 }

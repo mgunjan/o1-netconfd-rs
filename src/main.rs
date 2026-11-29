@@ -2,6 +2,7 @@
 
 use anyhow::Result;
 use clap::Parser;
+use o1_netconfd_rs::dashboard::{spawn_fleet_dashboard, DashboardState};
 use o1_netconfd_rs::datastore::{self, DatastoreEngine, PersistedStore};
 use o1_netconfd_rs::nacm::NacmConfig;
 use o1_netconfd_rs::sdk::spawn_6g_fleet;
@@ -85,6 +86,10 @@ struct Cli {
     /// Optional JSON output path for `--fleet` node manifest
     #[arg(long)]
     fleet_manifest: Option<PathBuf>,
+
+    /// Optional HTTP Mission-Control Visualizer address for `--fleet` (e.g. 127.0.0.1:8090) (#20)
+    #[arg(long)]
+    dashboard: Option<String>,
 }
 
 #[tokio::main]
@@ -125,7 +130,8 @@ async fn main() -> Result<()> {
         }
     }
 
-    if let Some(fleet_count) = cli.fleet {
+    if cli.fleet.is_some() || cli.dashboard.is_some() {
+        let fleet_count = cli.fleet.unwrap_or(18);
         let (host, port_str) = cli
             .listen
             .rsplit_once(':')
@@ -138,6 +144,12 @@ async fn main() -> Result<()> {
         let fleet = spawn_6g_fleet(root_dir, host, base_port, fleet_count, user_map).await?;
         if let Some(ref mf) = cli.fleet_manifest {
             fs::write(mf, serde_json::to_vec_pretty(&fleet.nodes)?)?;
+        }
+        if let Some(ref dash_addr) = cli.dashboard {
+            let dash_state = DashboardState::new(fleet.nodes.clone(), fleet.engines().to_vec());
+            let (bound_dash, _jh) = spawn_fleet_dashboard(dash_addr, dash_state).await?;
+            println!("6G Fleet Mission-Control Visualizer -> http://{bound_dash}");
+            tracing::info!(url = %format!("http://{bound_dash}"), "6G Fleet Visualizer live");
         }
         tracing::info!(
             nodes = fleet.nodes.len(),
