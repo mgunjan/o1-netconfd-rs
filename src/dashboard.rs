@@ -72,8 +72,7 @@ pub struct RecentWalEvent {
 pub struct FleetSnapshotResponse {
     pub node_count: usize,
     pub process_rss_mb: f64,
-    pub netopeer2_equiv_mb: f64,
-    pub ram_reduction_pct: f64,
+    pub per_node_rss_mb: f64,
     pub scoreboard: Scoreboard,
     pub nodes: Vec<FleetNodeView>,
     pub recent_events: Vec<RecentWalEvent>,
@@ -111,13 +110,8 @@ impl DashboardState {
 
     pub async fn build_snapshot(&self) -> FleetSnapshotResponse {
         let count = self.descriptors.len();
-        let rss_mb = current_process_rss_mb(count);
-        let netopeer_mb = (count as f64) * 120.0;
-        let reduction = if netopeer_mb > 0.0 {
-            ((1.0 - (rss_mb / netopeer_mb)) * 100.0).clamp(0.0, 99.9)
-        } else {
-            0.0
-        };
+        let rss_mb = current_process_rss_mb();
+        let per_node_mb = if count > 0 { rss_mb / (count as f64) } else { rss_mb };
 
         let badges_map = self.badges.lock().await.clone();
         let scoreboard = self.scoreboard.lock().await.clone();
@@ -217,8 +211,7 @@ impl DashboardState {
         FleetSnapshotResponse {
             node_count: count,
             process_rss_mb: (rss_mb * 10.0).round() / 10.0,
-            netopeer2_equiv_mb: netopeer_mb,
-            ram_reduction_pct: (reduction * 10.0).round() / 10.0,
+            per_node_rss_mb: (per_node_mb * 100.0).round() / 100.0,
             scoreboard,
             nodes,
             recent_events,
@@ -638,17 +631,31 @@ fn summarize_node_from_xml(
     (admin, op, owner, origin, tx, headline)
 }
 
-fn current_process_rss_mb(node_count: usize) -> f64 {
+fn current_process_rss_mb() -> f64 {
     #[cfg(target_os = "linux")]
     {
         if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {
-            if let Some(rss_pages) = statm.split_whitespace().nth(1).and_then(|s| s.parse::<u64>().ok()) {
+            if let Some(rss_pages) = statm
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u64>().ok())
+            {
                 return (rss_pages as f64 * 4096.0) / (1024.0 * 1024.0);
             }
         }
     }
-    // Lightweight baseline + ~0.42 MB per spawned async node/redb handle when /proc is unavailable
-    8.4 + (node_count as f64 * 0.42)
+    let pid = std::process::id().to_string();
+    if let Ok(out) = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &pid])
+        .output()
+    {
+        if let Ok(txt) = String::from_utf8(out.stdout) {
+            if let Ok(rss_kb) = txt.trim().parse::<f64>() {
+                return rss_kb / 1024.0;
+            }
+        }
+    }
+    0.0
 }
 
 /// Bind and serve the HTTP/1.1 6G Fleet Mission-Control Visualizer on `listen_addr`.
@@ -875,9 +882,9 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
     <div class="sub">Independent RFC 6241/8526/8641 + redb engines</div>
   </div>
   <div class="kpi">
-    <div class="lbl">Fleet Memory Footprint</div>
+    <div class="lbl">Measured Process RSS (Live OS)</div>
     <div class="val teal" id="kpiRam">-- MB</div>
-    <div class="sub" id="kpiRamSub">vs -- MB in netopeer2/sysrepo (0 /dev/shm)</div>
+    <div class="sub" id="kpiRamSub">-- MB/node · Single Rust process · 0 /dev/shm</div>
   </div>
   <div class="kpi">
     <div class="lbl">State Read-Back Agent (Q1 Only)</div>
@@ -903,22 +910,22 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
   <div>
     <div class="tier">
       <div class="tier-hdr">
-        <span>🛰️ Layer 1 · 6G Regenerative LEO NTN Constellation (<code>_3gpp-nr-nrm-ntn</code>)</span>
-        <span class="tag">Ground SMO vs. On-Board Eclipse Autonomy (<code>sat-obc</code>) &amp; Feeder Handover</span>
+        <span>🛰️ Layer 1 · 6G Regenerative LEO NTN Sandbox (<code>urn:o1-6g-sandbox:ntn</code>)</span>
+        <span class="tag">Ground SMO vs. Onboard Eclipse Autonomy (<code>sat-obc</code>) &amp; Feeder Handover</span>
       </div>
       <div class="grid" id="gridNtn"></div>
     </div>
     <div class="tier">
       <div class="tier-hdr">
-        <span>🧠 Layer 2 · GPU AI-RAN O-CU / O-DU Metro Cluster (<code>AERIAL_CUDA</code> / <code>DOCA_DPU</code>)</span>
+        <span>🧠 Layer 2 · GPU AI-RAN O-CU / O-DU Cluster (<code>AERIAL_CUDA</code> / <code>DOCA_DPU</code>)</span>
         <span class="tag">SMO rApp (<code>o1-client</code>) vs. E2 xApp vs. Sub-ms GPU dApp</span>
       </div>
       <div class="grid" id="gridAiran"></div>
     </div>
     <div class="tier">
       <div class="tier-hdr">
-        <span>📡 Layer 3 · 6G ISAC Joint Radar &amp; Comm Corridor (<code>_3gpp-6g-nrm-isac</code>)</span>
-        <span class="tag">Comm SLA Controller vs. Monostatic/Bistatic UAV Tracker (<code>isac-sensing</code>)</span>
+        <span>📡 Layer 3 · 6G ISAC Sensing + Comm Sandbox (<code>urn:o1-6g-sandbox:isac</code> · TR 22.837)</span>
+        <span class="tag">Comm SLA Controller vs. Monostatic/Bistatic Tracker (<code>isac-sensing</code>)</span>
       </div>
       <div class="grid" id="gridIsac"></div>
     </div>
@@ -965,7 +972,7 @@ async function refresh() {
   document.getElementById('kpiNodes').textContent = data.node_count + ' Nodes';
   document.getElementById('kpiRam').textContent = data.process_rss_mb + ' MB';
   document.getElementById('kpiRamSub').textContent =
-    `vs ${data.netopeer2_equiv_mb} MB netopeer2 (-${data.ram_reduction_pct}% RAM · 0 /dev/shm)`;
+    `${data.per_node_rss_mb} MB/node · Single Rust process · Zero /dev/shm`;
   const errs = data.scoreboard.readback_wrong_credit + data.scoreboard.readback_silent_t4_miss;
   document.getElementById('kpiWrong').textContent = errs + ' Misattributed';
   document.getElementById('kpiWrongSub').textContent =

@@ -1,10 +1,13 @@
-module _3gpp-nr-nrm-ntn {
+module o1-exp-ntn {
   yang-version 1.1;
-  namespace "urn:3gpp:sa5:_3gpp-nr-nrm-ntn";
-  prefix ntn3gpp;
+  namespace "urn:o1-6g-sandbox:ntn";
+  prefix o1ntn;
 
   revision 2026-11-28 {
-    description "3GPP Rel-19/20 Non-Terrestrial Network (NTN) NRM for regenerative LEO/MEO/GEO/HAPS O-DU & gNB payloads.";
+    description
+      "Experimental 6G Rel-20/21 research sandbox schema exploring multi-writer O1 causal
+       provenance for regenerative LEO/MEO/GEO/HAPS payloads (Ground SMO vs. spaceborne OBC
+       eclipse autonomy across LOS/AOS feeder-link handovers). Not a normative 3GPP SA5 module.";
   }
 
   container ManagedElement {

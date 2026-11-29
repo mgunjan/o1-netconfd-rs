@@ -1,10 +1,13 @@
-module _3gpp-6g-nrm-isac {
+module o1-exp-isac {
   yang-version 1.1;
-  namespace "urn:3gpp:sa5:_3gpp-6g-nrm-isac";
-  prefix isac6g;
+  namespace "urn:o1-6g-sandbox:isac";
+  prefix o1isac;
 
   revision 2026-11-28 {
-    description "3GPP Rel-20 / ETSI ISG ISAC 6G Integrated Sensing and Communications (ISAC) NRM.";
+    description
+      "Experimental 6G Rel-20/21 research sandbox schema exploring multi-writer O1 causal
+       provenance for Integrated Sensing and Communications (inspired by 3GPP TR 22.837 and
+       ETSI ISG ISAC). Not a normative 3GPP SA5 module.";
   }
 
   container ManagedElement {

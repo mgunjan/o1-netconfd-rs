@@ -17,8 +17,8 @@ use tokio::sync::{broadcast, Mutex};
 pub const DEMO_NS: &str = "urn:demo:o1:nrcelldu";
 pub const ODU_3GPP_NS: &str = "urn:3gpp:sa5:_3gpp-nr-nrm-nrcelldu";
 pub const OCU_NRM_NS: &str = "urn:3gpp:sa5:_3gpp-nr-nrm-nrcellcu";
-pub const NTN_NRM_NS: &str = "urn:3gpp:sa5:_3gpp-nr-nrm-ntn";
-pub const ISAC_NRM_NS: &str = "urn:3gpp:sa5:_3gpp-6g-nrm-isac";
+pub const NTN_NRM_NS: &str = "urn:o1-6g-sandbox:ntn";
+pub const ISAC_NRM_NS: &str = "urn:o1-6g-sandbox:isac";
 pub const PROVENANCE_NS: &str = "urn:o1:provenance:1.0";
 pub const NOTIF_WRAP_NS: &str = "urn:ietf:params:xml:ns:netconf:notification:1.0";
 pub const REPLAY_MOD_NS: &str = "urn:ietf:params:xml:ns:netmod:notification";
@@ -180,8 +180,8 @@ impl ManagedFunctionKind {
     pub fn module_prefix(&self) -> &'static str {
         match self {
             Self::NRCellDU => "/demo-nrcelldu:managed-element",
-            Self::NTNFunction => "/_3gpp-nr-nrm-ntn:ManagedElement",
-            Self::ISACFunction => "/_3gpp-6g-nrm-isac:ManagedElement",
+            Self::NTNFunction => "/o1-exp-ntn:ManagedElement",
+            Self::ISACFunction => "/o1-exp-isac:ManagedElement",
             _ => "/_3gpp-nr-nrm-nrcellcu:ManagedElement",
         }
     }
@@ -189,8 +189,8 @@ impl ManagedFunctionKind {
     pub fn yang_module_name(&self) -> &'static str {
         match self {
             Self::NRCellDU => "demo-nrcelldu",
-            Self::NTNFunction => "_3gpp-nr-nrm-ntn",
-            Self::ISACFunction => "_3gpp-6g-nrm-isac",
+            Self::NTNFunction => "o1-exp-ntn",
+            Self::ISACFunction => "o1-exp-isac",
             _ => "_3gpp-nr-nrm-nrcellcu",
         }
     }

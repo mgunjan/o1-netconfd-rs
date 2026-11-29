@@ -57,8 +57,8 @@ pub fn build_server_hello(session_id: u64) -> String {
              <capability>urn:demo:o1:nrcelldu?module=demo-nrcelldu&amp;revision=2026-11-25</capability>\
              <capability>urn:3gpp:sa5:_3gpp-nr-nrm-nrcelldu?module=_3gpp-nr-nrm-nrcelldu&amp;revision=2026-11-28</capability>\
              <capability>urn:3gpp:sa5:_3gpp-nr-nrm-nrcellcu?module=_3gpp-nr-nrm-nrcellcu&amp;revision=2026-11-27</capability>\
-             <capability>urn:3gpp:sa5:_3gpp-nr-nrm-ntn?module=_3gpp-nr-nrm-ntn&amp;revision=2026-11-28</capability>\
-             <capability>urn:3gpp:sa5:_3gpp-6g-nrm-isac?module=_3gpp-6g-nrm-isac&amp;revision=2026-11-28</capability>\
+             <capability>urn:o1-6g-sandbox:ntn?module=o1-exp-ntn&amp;revision=2026-11-28</capability>\
+             <capability>urn:o1-6g-sandbox:isac?module=o1-exp-isac&amp;revision=2026-11-28</capability>\
            </capabilities>\
            <session-id>{session_id}</session-id>\
          </hello>"

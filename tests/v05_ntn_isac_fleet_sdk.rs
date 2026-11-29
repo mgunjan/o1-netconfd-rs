@@ -1,6 +1,6 @@
 //! End-to-end integration tests for `v0.5`:
-//! - 6G Regenerative LEO NTN (`_3gpp-nr-nrm-ntn`, `sat-obc` vs `feeder-handover` vs `o1-client`)
-//! - 6G Integrated Sensing and Communications (`_3gpp-6g-nrm-isac`, `isac-sensing` PRB/radar provenance & `<operational>` targets)
+//! - 6G Regenerative LEO NTN sandbox (`urn:o1-6g-sandbox:ntn`, `sat-obc` vs `feeder-handover` vs `o1-client`)
+//! - 6G Integrated Sensing and Communications sandbox (`urn:o1-6g-sandbox:isac`, `isac-sensing` PRB/radar provenance & `<operational>` targets)
 //! - Generic user-supplied custom YANG 1.1 module persistence + `o1p:*` provenance (`O1ServerBuilder`)
 //! - Multi-node 6G Fleet Simulator (`spawn_6g_fleet` across AI-RAN + NTN + ISAC)
 
@@ -44,7 +44,7 @@ async fn v05_ntn_and_isac_multi_writer_provenance_and_nmda_operational_telemetry
     let smo_6g_cfg = format!(
         "<rpc xmlns=\"{NETCONF_BASE_NS}\" message-id=\"1\" tx-id=\"tx-smo-6g\">\
            <edit-config><target><running/></target><config>\
-             <ManagedElement xmlns=\"urn:3gpp:sa5:_3gpp-nr-nrm-ntn\">\
+             <ManagedElement xmlns=\"urn:o1-6g-sandbox:ntn\">\
                <NTNFunction>\
                  <id>leo-sat-42</id>\
                  <attributes>\
@@ -57,7 +57,7 @@ async fn v05_ntn_and_isac_multi_writer_provenance_and_nmda_operational_telemetry
                  </attributes>\
                </NTNFunction>\
              </ManagedElement>\
-             <ManagedElement xmlns=\"urn:3gpp:sa5:_3gpp-6g-nrm-isac\">\
+             <ManagedElement xmlns=\"urn:o1-6g-sandbox:isac\">\
                <ISACFunction>\
                  <id>isac-sector-1</id>\
                  <attributes>\
@@ -78,7 +78,7 @@ async fn v05_ntn_and_isac_multi_writer_provenance_and_nmda_operational_telemetry
     let obc_eclipse = format!(
         "<rpc xmlns=\"{NETCONF_BASE_NS}\" message-id=\"2\" tx-id=\"tx-obc-eclipse\" writer-origin=\"sat-obc\">\
            <edit-config><target><running/></target><config>\
-             <ManagedElement xmlns=\"urn:3gpp:sa5:_3gpp-nr-nrm-ntn\">\
+             <ManagedElement xmlns=\"urn:o1-6g-sandbox:ntn\">\
                <NTNFunction><id>leo-sat-42</id><attributes><administrativeState>LOCKED</administrativeState></attributes></NTNFunction>\
              </ManagedElement>\
            </config></edit-config>\
@@ -89,7 +89,7 @@ async fn v05_ntn_and_isac_multi_writer_provenance_and_nmda_operational_telemetry
     let isac_track = format!(
         "<rpc xmlns=\"{NETCONF_BASE_NS}\" message-id=\"3\" tx-id=\"tx-isac-uav\" writer-origin=\"isac-sensing\">\
            <edit-config><target><running/></target><config>\
-             <ManagedElement xmlns=\"urn:3gpp:sa5:_3gpp-6g-nrm-isac\">\
+             <ManagedElement xmlns=\"urn:o1-6g-sandbox:isac\">\
                <ISACFunction><id>isac-sector-1</id><attributes><sensingMode>BISTATIC</sensingMode><sensingPrbBudgetPct>35</sensingPrbBudgetPct></attributes></ISACFunction>\
              </ManagedElement>\
            </config></edit-config>\

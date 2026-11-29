@@ -75,12 +75,12 @@ const EMBEDDED_MODULES: &[(&str, &str)] = &[
         include_str!("../yang/_3gpp-nr-nrm-nrcellcu@2026-11-27.yang"),
     ),
     (
-        "_3gpp-nr-nrm-ntn@2026-11-28.yang",
-        include_str!("../yang/_3gpp-nr-nrm-ntn@2026-11-28.yang"),
+        "o1-exp-ntn@2026-11-28.yang",
+        include_str!("../yang/o1-exp-ntn@2026-11-28.yang"),
     ),
     (
-        "_3gpp-6g-nrm-isac@2026-11-28.yang",
-        include_str!("../yang/_3gpp-6g-nrm-isac@2026-11-28.yang"),
+        "o1-exp-isac@2026-11-28.yang",
+        include_str!("../yang/o1-exp-isac@2026-11-28.yang"),
     ),
     (
         "o-ran-sync@2024-07-15.yang",
