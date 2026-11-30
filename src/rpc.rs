@@ -278,6 +278,16 @@ pub async fn handle_rpc_full(
                     "Unsupported writer-origin: {bad_origin}"
                 ))));
             }
+            if let Some(ref bad_prio) = parsed.invalid_priority {
+                return ok_outcome(wrap_err(NetconfError::invalid_value(format!(
+                    "Invalid priority (expected u8 0..=255): {bad_prio}"
+                ))));
+            }
+            if let Some(ref bad_ttl) = parsed.invalid_ttl_secs {
+                return ok_outcome(wrap_err(NetconfError::invalid_value(format!(
+                    "Invalid ttl-secs (expected u64): {bad_ttl}"
+                ))));
+            }
             if let Some(ref cfg_xml) = parsed.inline_config_xml {
                 if !cfg_xml.trim().is_empty() {
                     if let Err(schema_err) = engine.validate_xml_payload(cfg_xml, false) {
@@ -286,12 +296,66 @@ pub async fn handle_rpc_full(
                 }
             }
             if parsed.edits.is_empty() {
+                if !parsed.lease_requests.is_empty() {
+                    if let Err(e) = engine.nacm().check_write_path(
+                        identity,
+                        "mgunjan-provenance",
+                        "/mgunjan-provenance:leases",
+                        crate::nacm::AccessOp::Update,
+                    ) {
+                        return ok_outcome(wrap_err(e));
+                    }
+                    for req in &parsed.lease_requests {
+                        if let Some(ref bad_origin) = req.invalid_owner_origin {
+                            return ok_outcome(wrap_err(NetconfError::invalid_value(format!(
+                                "Unsupported owner-origin: {bad_origin}"
+                            ))));
+                        }
+                        if let Some(ref bad_prio) = req.invalid_priority {
+                            return ok_outcome(wrap_err(NetconfError::invalid_value(format!(
+                                "Invalid lease priority (expected u8 0..=255): {bad_prio}"
+                            ))));
+                        }
+                        if let Some(ref bad_ttl) = req.invalid_ttl_secs {
+                            return ok_outcome(wrap_err(NetconfError::invalid_value(format!(
+                                "Invalid lease ttl-secs (expected u64): {bad_ttl}"
+                            ))));
+                        }
+                        let lease_target = req.target.as_deref().unwrap_or("").trim();
+                        let owner_principal = req
+                            .owner_principal
+                            .as_deref()
+                            .unwrap_or(username);
+                        let owner_origin = req
+                            .owner_origin
+                            .or(parsed.writer_origin)
+                            .unwrap_or(WriterOrigin::O1Client);
+                        let priority = req.priority.or(parsed.priority).unwrap_or(0);
+                        let ttl_secs = req.ttl_secs.or(parsed.ttl_secs).unwrap_or(60);
+                        if let Err(e) = engine
+                            .acquire_lease(
+                                lease_target,
+                                owner_principal,
+                                owner_origin,
+                                priority,
+                                std::time::Duration::from_secs(ttl_secs),
+                            )
+                            .await
+                        {
+                            return ok_outcome(wrap_err(e));
+                        }
+                    }
+                    return ok_outcome(wrap_ok());
+                }
                 if let Some(ref cfg_xml) = parsed.inline_config_xml {
                     if !cfg_xml.trim().is_empty() {
                         let meta = WriteMeta {
                             tx_id: parsed.tx_id.clone(),
                             traceparent: parsed.traceparent.clone(),
                             writer_origin: parsed.writer_origin.unwrap_or(WriterOrigin::O1Client),
+                            if_match: parsed.if_match.clone(),
+                            priority: parsed.priority,
+                            lease_ttl_secs: parsed.ttl_secs,
                         };
                         return match engine
                             .edit_generic_xml_with_identity(
@@ -316,6 +380,9 @@ pub async fn handle_rpc_full(
                 tx_id: parsed.tx_id.clone(),
                 traceparent: parsed.traceparent.clone(),
                 writer_origin: parsed.writer_origin.unwrap_or(WriterOrigin::O1Client),
+                if_match: parsed.if_match.clone(),
+                priority: parsed.priority,
+                lease_ttl_secs: parsed.ttl_secs,
             };
             match engine
                 .edit_objects_with_identity(target, &parsed.edits, identity, session_id, meta)
@@ -326,6 +393,16 @@ pub async fn handle_rpc_full(
             }
         }
         Some("commit") => {
+            if let Some(ref bad_origin) = parsed.invalid_writer_origin {
+                return ok_outcome(wrap_err(NetconfError::invalid_value(format!(
+                    "Unsupported writer-origin: {bad_origin}"
+                ))));
+            }
+            if let Some(ref bad_prio) = parsed.invalid_priority {
+                return ok_outcome(wrap_err(NetconfError::invalid_value(format!(
+                    "Invalid priority (expected u8 0..=255): {bad_prio}"
+                ))));
+            }
             let timeout = parsed
                 .confirm_timeout
                 .as_deref()
@@ -335,6 +412,9 @@ pub async fn handle_rpc_full(
                 tx_id: parsed.tx_id.clone(),
                 traceparent: parsed.traceparent.clone(),
                 writer_origin: parsed.writer_origin.unwrap_or(WriterOrigin::O1Client),
+                if_match: parsed.if_match.clone(),
+                priority: parsed.priority,
+                lease_ttl_secs: parsed.ttl_secs,
             };
             match engine
                 .commit_with_meta(
@@ -350,6 +430,99 @@ pub async fn handle_rpc_full(
                 .await
             {
                 Ok(()) => ok_outcome(wrap_ok()),
+                Err(e) => ok_outcome(wrap_err(e)),
+            }
+        }
+        Some("acquire-lease") => {
+            if let Some(ref bad_origin) = parsed
+                .invalid_lease_owner_origin
+                .as_ref()
+                .or(parsed.invalid_writer_origin.as_ref())
+            {
+                return ok_outcome(wrap_err(NetconfError::invalid_value(format!(
+                    "Unsupported owner-origin: {bad_origin}"
+                ))));
+            }
+            if let Some(ref bad_prio) = parsed.invalid_priority {
+                return ok_outcome(wrap_err(NetconfError::invalid_value(format!(
+                    "Invalid priority (expected u8 0..=255): {bad_prio}"
+                ))));
+            }
+            if let Some(ref bad_ttl) = parsed.invalid_ttl_secs {
+                return ok_outcome(wrap_err(NetconfError::invalid_value(format!(
+                    "Invalid ttl-secs (expected u64): {bad_ttl}"
+                ))));
+            }
+            let target = parsed
+                .lease_target
+                .as_deref()
+                .or(parsed.target.as_deref())
+                .unwrap_or("")
+                .trim();
+            let owner_principal = parsed
+                .lease_owner_principal
+                .as_deref()
+                .unwrap_or(username);
+            let owner_origin = parsed
+                .lease_owner_origin
+                .or(parsed.writer_origin)
+                .unwrap_or(WriterOrigin::O1Client);
+            let priority = parsed.priority.unwrap_or(0);
+            let ttl_secs = parsed.ttl_secs.unwrap_or(60);
+            match engine
+                .acquire_lease(
+                    target,
+                    owner_principal,
+                    owner_origin,
+                    priority,
+                    std::time::Duration::from_secs(ttl_secs),
+                )
+                .await
+            {
+                Ok(_) => ok_outcome(wrap_ok()),
+                Err(e) => ok_outcome(wrap_err(e)),
+            }
+        }
+        Some("release-lease") => {
+            if let Some(ref bad_origin) = parsed
+                .invalid_lease_owner_origin
+                .as_ref()
+                .or(parsed.invalid_writer_origin.as_ref())
+            {
+                return ok_outcome(wrap_err(NetconfError::invalid_value(format!(
+                    "Unsupported owner-origin: {bad_origin}"
+                ))));
+            }
+            if let Some(ref bad_prio) = parsed.invalid_priority {
+                return ok_outcome(wrap_err(NetconfError::invalid_value(format!(
+                    "Invalid priority (expected u8 0..=255): {bad_prio}"
+                ))));
+            }
+            let target = parsed
+                .lease_target
+                .as_deref()
+                .or(parsed.target.as_deref())
+                .unwrap_or("")
+                .trim();
+            if target.is_empty() {
+                return ok_outcome(wrap_err(NetconfError::invalid_value(
+                    "Missing <target> in <release-lease>",
+                )));
+            }
+            let owner_principal = parsed
+                .lease_owner_principal
+                .as_deref()
+                .unwrap_or(username);
+            let owner_origin = parsed
+                .lease_owner_origin
+                .or(parsed.writer_origin)
+                .unwrap_or(WriterOrigin::O1Client);
+            let priority = parsed.priority.unwrap_or(0);
+            match engine
+                .release_lease(target, owner_principal, owner_origin, priority)
+                .await
+            {
+                Ok(_) => ok_outcome(wrap_ok()),
                 Err(e) => ok_outcome(wrap_err(e)),
             }
         }
@@ -514,6 +687,18 @@ fn apply_optional_filter(raw_xml: &str, parsed: &ParsedRpc) -> Result<String, Ne
 }
 
 #[derive(Default, Debug)]
+struct LeaseEditRequest {
+    target: Option<String>,
+    owner_principal: Option<String>,
+    owner_origin: Option<WriterOrigin>,
+    invalid_owner_origin: Option<String>,
+    priority: Option<u8>,
+    invalid_priority: Option<String>,
+    ttl_secs: Option<u64>,
+    invalid_ttl_secs: Option<String>,
+}
+
+#[derive(Default, Debug)]
 struct ParsedRpc {
     message_id: Option<String>,
     op: Option<String>,
@@ -539,6 +724,16 @@ struct ParsedRpc {
     persist_id: Option<String>,
     start_time: Option<String>,
     tx_id: Option<String>,
+    if_match: Option<String>,
+    priority: Option<u8>,
+    invalid_priority: Option<String>,
+    ttl_secs: Option<u64>,
+    invalid_ttl_secs: Option<String>,
+    lease_target: Option<String>,
+    lease_owner_origin: Option<WriterOrigin>,
+    invalid_lease_owner_origin: Option<String>,
+    lease_owner_principal: Option<String>,
+    lease_requests: Vec<LeaseEditRequest>,
     traceparent: Option<String>,
     writer_origin: Option<WriterOrigin>,
     invalid_writer_origin: Option<String>,
@@ -611,7 +806,28 @@ fn extract_inner_element_slice(xml: &str, tag_local: &str) -> Option<String> {
     None
 }
 
-fn extract_meta_attrs(e: &quick_xml::events::BytesStart<'_>, out: &mut ParsedRpc) {
+fn canonical_leaf_name(tag: &str) -> Option<&'static str> {
+    match tag {
+        "administrativeState" => Some("administrativeState"),
+        "rrmPolicyId" | "aiRrmPolicyId" => Some("rrmPolicyId"),
+        "orbitType" => Some("orbitType"),
+        "altitudeKm" => Some("altitudeKm"),
+        "minElevationDeg" => Some("minElevationDeg"),
+        "beamFootprintMode" => Some("beamFootprintMode"),
+        "sensingMode" => Some("sensingMode"),
+        "bandwidthMhz" => Some("bandwidthMhz"),
+        "carrierFreqGhz" => Some("carrierFreqGhz"),
+        "sensingPrbBudgetPct" => Some("sensingPrbBudgetPct"),
+        _ => None,
+    }
+}
+
+fn extract_meta_attrs(
+    e: &quick_xml::events::BytesStart<'_>,
+    out: &mut ParsedRpc,
+    current_edit: &mut Option<PendingObjectEdit>,
+    current_lease: &mut Option<LeaseEditRequest>,
+) {
     let elem_local = local_name(e.name().as_ref());
     let mut filter_is_xpath = false;
     let mut select_val: Option<String> = None;
@@ -621,7 +837,67 @@ fn extract_meta_attrs(e: &quick_xml::events::BytesStart<'_>, out: &mut ParsedRpc
         let val = String::from_utf8_lossy(&attr.value).into_owned();
         match key.as_str() {
             "message-id" if elem_local == "rpc" => out.message_id = Some(val),
-            "tx-id" | "txid" | "etag" => out.tx_id = Some(val),
+            "tx-id" | "txid" => out.tx_id = Some(val),
+            "if-match" | "etag" => {
+                if let Some(ref mut ed) = current_edit {
+                    if let Some(leaf_name) = canonical_leaf_name(&elem_local) {
+                        ed.edit.leaf_if_match.insert(leaf_name.to_string(), val);
+                    } else {
+                        ed.edit.if_match = Some(val);
+                    }
+                } else {
+                    out.if_match = Some(val);
+                }
+            }
+            "priority" => {
+                if let Some(ref mut lease) = current_lease {
+                    match val.trim().parse::<u8>() {
+                        Ok(p) => lease.priority = Some(p),
+                        Err(_) => lease.invalid_priority = Some(val),
+                    }
+                } else {
+                    match val.trim().parse::<u8>() {
+                        Ok(p) => out.priority = Some(p),
+                        Err(_) => out.invalid_priority = Some(val),
+                    }
+                }
+            }
+            "ttl-secs" | "ttl_secs" | "lease-ttl-secs" => {
+                if let Some(ref mut lease) = current_lease {
+                    match val.trim().parse::<u64>() {
+                        Ok(t) => lease.ttl_secs = Some(t),
+                        Err(_) => lease.invalid_ttl_secs = Some(val),
+                    }
+                } else {
+                    match val.trim().parse::<u64>() {
+                        Ok(t) => out.ttl_secs = Some(t),
+                        Err(_) => out.invalid_ttl_secs = Some(val),
+                    }
+                }
+            }
+            "owner-origin" | "owner_origin" => {
+                if let Some(ref mut lease) = current_lease {
+                    if let Some(wo) = WriterOrigin::parse_str(&val) {
+                        lease.owner_origin = Some(wo);
+                    } else {
+                        lease.invalid_owner_origin = Some(val);
+                    }
+                } else if let Some(wo) = WriterOrigin::parse_str(&val) {
+                    out.lease_owner_origin = Some(wo);
+                } else {
+                    out.invalid_lease_owner_origin = Some(val);
+                }
+            }
+            "owner-principal" | "owner_principal" => {
+                if let Some(ref mut lease) = current_lease {
+                    lease.owner_principal = Some(val);
+                } else {
+                    out.lease_owner_principal = Some(val);
+                }
+            }
+            "target" if elem_local == "acquire-lease" || elem_local == "release-lease" => {
+                out.lease_target = Some(val);
+            }
             "traceparent" => out.traceparent = Some(val),
             "writer-origin" => {
                 if let Some(wo) = WriterOrigin::parse_str(&val) {
@@ -656,13 +932,13 @@ fn parse_rpc(xml: &str) -> ParsedRpc {
 
     let mut stack: Vec<String> = Vec::new();
     let mut current_edit: Option<PendingObjectEdit> = None;
+    let mut current_lease: Option<LeaseEditRequest> = None;
     let mut saw_subtree_filter_tag = false;
     let mut saw_config_tag = false;
 
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
-                extract_meta_attrs(&e, &mut out);
                 let name = local_name(e.name().as_ref());
                 if name == "with-provenance" || name == "with-metadata" {
                     out.with_provenance = true;
@@ -688,35 +964,38 @@ fn parse_rpc(xml: &str) -> ParsedRpc {
                     out.confirmed = true;
                 } else if name == "on-change" && out.sync_on_start.is_none() {
                     out.sync_on_start = Some(false);
+                } else if name == "lease" && !saw_subtree_filter_tag {
+                    current_lease = Some(LeaseEditRequest::default());
                 } else if let Some(kind) = parse_managed_kind(&name) {
                     if !saw_subtree_filter_tag {
                         current_edit = Some(PendingObjectEdit::new(kind));
                     }
                 }
+                extract_meta_attrs(&e, &mut out, &mut current_edit, &mut current_lease);
                 stack.push(name);
             }
             Ok(Event::Empty(e)) => {
-                extract_meta_attrs(&e, &mut out);
                 let name = local_name(e.name().as_ref());
                 if name == "with-provenance" || name == "with-metadata" {
                     out.with_provenance = true;
                 } else if name == "with-origin" {
                     out.with_origin = true;
                 } else if stack.len() == 1 && stack[0] == "rpc" && out.op.is_none() {
-                    out.op = Some(name);
+                    out.op = Some(name.clone());
                 } else if stack.last().map(|s| s.as_str()) == Some("source") {
                     if name == "config" {
                         saw_config_tag = true;
                     } else {
-                        out.source = Some(name);
+                        out.source = Some(name.clone());
                     }
                 } else if stack.last().map(|s| s.as_str()) == Some("target") {
-                    out.target = Some(name);
+                    out.target = Some(name.clone());
                 } else if name == "config" {
                     saw_config_tag = true;
                 } else if name == "confirmed" {
                     out.confirmed = true;
                 }
+                extract_meta_attrs(&e, &mut out, &mut current_edit, &mut current_lease);
             }
             Ok(Event::Text(t)) => {
                 let val = t.unescape().map(|c| c.into_owned()).unwrap_or_default();
@@ -787,6 +1066,69 @@ fn parse_rpc(xml: &str) -> ParsedRpc {
                             ed.edit.sensing_prb_budget_pct = val.parse::<u32>().ok();
                         }
                     }
+                    Some("target") | Some("target-path") => {
+                        if let Some(ref mut lease) = current_lease {
+                            lease.target = Some(val);
+                        } else if matches!(
+                            out.op.as_deref(),
+                            Some("acquire-lease") | Some("release-lease")
+                        ) {
+                            out.lease_target = Some(val);
+                        }
+                    }
+                    Some("owner-origin") | Some("owner_origin") => {
+                        if let Some(ref mut lease) = current_lease {
+                            if let Some(wo) = WriterOrigin::parse_str(&val) {
+                                lease.owner_origin = Some(wo);
+                            } else {
+                                lease.invalid_owner_origin = Some(val);
+                            }
+                        } else if let Some(wo) = WriterOrigin::parse_str(&val) {
+                            out.lease_owner_origin = Some(wo);
+                        } else {
+                            out.invalid_lease_owner_origin = Some(val);
+                        }
+                    }
+                    Some("owner-principal") | Some("owner_principal") | Some("owner") => {
+                        if let Some(ref mut lease) = current_lease {
+                            lease.owner_principal = Some(val);
+                        } else {
+                            out.lease_owner_principal = Some(val);
+                        }
+                    }
+                    Some("priority") => {
+                        if let Some(ref mut lease) = current_lease {
+                            match val.trim().parse::<u8>() {
+                                Ok(p) => lease.priority = Some(p),
+                                Err(_) => lease.invalid_priority = Some(val),
+                            }
+                        } else {
+                            match val.trim().parse::<u8>() {
+                                Ok(p) => out.priority = Some(p),
+                                Err(_) => out.invalid_priority = Some(val),
+                            }
+                        }
+                    }
+                    Some("ttl-secs") | Some("ttl_secs") | Some("ttl") | Some("lease-ttl-secs") => {
+                        if let Some(ref mut lease) = current_lease {
+                            match val.trim().parse::<u64>() {
+                                Ok(t) => lease.ttl_secs = Some(t),
+                                Err(_) => lease.invalid_ttl_secs = Some(val),
+                            }
+                        } else {
+                            match val.trim().parse::<u64>() {
+                                Ok(t) => out.ttl_secs = Some(t),
+                                Err(_) => out.invalid_ttl_secs = Some(val),
+                            }
+                        }
+                    }
+                    Some("if-match") | Some("etag") => {
+                        if let Some(ref mut ed) = current_edit {
+                            ed.edit.if_match = Some(val);
+                        } else {
+                            out.if_match = Some(val);
+                        }
+                    }
                     Some("datastore") => out.datastore = Some(val),
                     Some("xpath-filter") | Some("datastore-xpath-filter") => {
                         out.xpath_filter = Some(val);
@@ -824,7 +1166,11 @@ fn parse_rpc(xml: &str) -> ParsedRpc {
             }
             Ok(Event::End(e)) => {
                 let name = local_name(e.name().as_ref());
-                if parse_managed_kind(&name).is_some() {
+                if name == "lease" {
+                    if let Some(lease) = current_lease.take() {
+                        out.lease_requests.push(lease);
+                    }
+                } else if parse_managed_kind(&name).is_some() {
                     if let Some(ed) = current_edit.take() {
                         out.edits.push(ed.into_object_edit());
                     }
@@ -1172,5 +1518,198 @@ mod tests {
         );
         let err_res = handle_rpc(&bad_origin, &engine, "smo", sid_smo, None).await;
         assert!(err_res.reply_xml.contains("<error-tag>invalid-value</error-tag>"));
+    }
+
+    #[tokio::test]
+    async fn rpc_if_match_preconditions_and_stale_race_txid_mismatch() {
+        let dir = tempdir().unwrap();
+        let engine = DatastoreEngine::open(dir.path().join("rpc_if_match.json"), false).unwrap();
+        let sid_mro = engine.allocate_session_id().await.unwrap();
+        let sid_energy = engine.allocate_session_id().await.unwrap();
+
+        // 1. Seed cell-1 with tx-id="tx-1"
+        let seed_rpc = format!(
+            "<rpc xmlns=\"{NETCONF_BASE_NS}\" message-id=\"601\" tx-id=\"tx-1\" writer-origin=\"smo-rapp\">\
+               <edit-config><target><running/></target><config>\
+                 <managed-element xmlns=\"urn:demo:o1:nrcelldu\">\
+                   <NRCellDU><id>cell-1</id><attributes><administrativeState>UNLOCKED</administrativeState></attributes></NRCellDU>\
+                 </managed-element>\
+               </config></edit-config>\
+             </rpc>"
+        );
+        assert!(handle_rpc(&seed_rpc, &engine, "rapp-mro", sid_mro, None)
+            .await
+            .reply_xml
+            .contains("<ok/>"));
+
+        // 2. Conditional edit using o1p:if-match="tx-1" on <NRCellDU> succeeds and advances tx-id to tx-2
+        let cond_edit = format!(
+            "<rpc xmlns=\"{NETCONF_BASE_NS}\" message-id=\"602\" tx-id=\"tx-2\" writer-origin=\"smo-rapp\">\
+               <edit-config><target><running/></target><config>\
+                 <managed-element xmlns=\"urn:demo:o1:nrcelldu\" xmlns:o1p=\"{PROVENANCE_NS}\">\
+                   <NRCellDU o1p:if-match=\"tx-1\"><id>cell-1</id><attributes><administrativeState>SHUTTINGDOWN</administrativeState></attributes></NRCellDU>\
+                 </managed-element>\
+               </config></edit-config>\
+             </rpc>"
+        );
+        assert!(handle_rpc(&cond_edit, &engine, "rapp-mro", sid_mro, None)
+            .await
+            .reply_xml
+            .contains("<ok/>"));
+
+        // 3. Stale read-modify-write by rapp-energy using stale txid:etag="tx-1" rejects with txid-mismatch
+        let stale_edit = format!(
+            "<rpc xmlns=\"{NETCONF_BASE_NS}\" message-id=\"603\" tx-id=\"tx-energy-stale\" writer-origin=\"smo-rapp\">\
+               <edit-config><target><running/></target><config>\
+                 <managed-element xmlns=\"urn:demo:o1:nrcelldu\" xmlns:txid=\"{PROVENANCE_NS}\">\
+                   <NRCellDU><id>cell-1</id><attributes><administrativeState txid:etag=\"tx-1\">LOCKED</administrativeState></attributes></NRCellDU>\
+                 </managed-element>\
+               </config></edit-config>\
+             </rpc>"
+        );
+        let stale_reply = handle_rpc(&stale_edit, &engine, "rapp-energy", sid_energy, None).await;
+        assert!(stale_reply.reply_xml.contains("<error-type>application</error-type>"));
+        assert!(stale_reply.reply_xml.contains("<error-tag>operation-failed</error-tag>"));
+        assert!(stale_reply.reply_xml.contains("<error-app-tag>txid-mismatch</error-app-tag>"));
+        assert!(stale_reply.reply_xml.contains("tx-1"));
+        assert!(stale_reply.reply_xml.contains("tx-2"));
+
+        // 4. <commit> with <if-match> element: stale rejected, matching succeeds and advances tx-id
+        let cand_edit = format!(
+            "<rpc xmlns=\"{NETCONF_BASE_NS}\" message-id=\"604\" tx-id=\"tx-3\">\
+               <edit-config><target><candidate/></target><config>\
+                 <managed-element xmlns=\"urn:demo:o1:nrcelldu\">\
+                   <NRCellDU><id>cell-1</id><attributes><administrativeState>LOCKED</administrativeState></attributes></NRCellDU>\
+                 </managed-element>\
+               </config></edit-config>\
+             </rpc>"
+        );
+        assert!(handle_rpc(&cand_edit, &engine, "rapp-energy", sid_energy, None)
+            .await
+            .reply_xml
+            .contains("<ok/>"));
+
+        let stale_commit = format!(
+            "<rpc xmlns=\"{NETCONF_BASE_NS}\" message-id=\"605\">\
+               <commit><if-match>tx-1</if-match></commit>\
+             </rpc>"
+        );
+        let stale_commit_reply = handle_rpc(&stale_commit, &engine, "rapp-energy", sid_energy, None).await;
+        assert!(stale_commit_reply.reply_xml.contains("<error-app-tag>txid-mismatch</error-app-tag>"));
+
+        let ok_commit = format!(
+            "<rpc xmlns=\"{NETCONF_BASE_NS}\" message-id=\"606\">\
+               <commit><if-match>tx-2</if-match></commit>\
+             </rpc>"
+        );
+        assert!(handle_rpc(&ok_commit, &engine, "rapp-energy", sid_energy, None)
+            .await
+            .reply_xml
+            .contains("<ok/>"));
+
+        let get_prov = format!(
+            "<rpc xmlns=\"{NETCONF_BASE_NS}\" message-id=\"607\">\
+               <get-config><source><running/></source><with-provenance/></get-config>\
+             </rpc>"
+        );
+        let read_res = handle_rpc(&get_prov, &engine, "rapp-energy", sid_energy, None).await;
+        assert!(read_res.reply_xml.contains("<administrativeState"));
+        assert!(read_res.reply_xml.contains("LOCKED"));
+        assert!(read_res.reply_xml.contains("o1p:tx-id=\"tx-3\""));
+    }
+
+    #[tokio::test]
+    async fn rpc_priority_lease_acquire_conflict_override_and_release() {
+        let dir = tempdir().unwrap();
+        let engine = DatastoreEngine::open(dir.path().join("rpc_lease.json"), false).unwrap();
+        let sid_sat = engine.allocate_session_id().await.unwrap();
+        let sid_rapp = engine.allocate_session_id().await.unwrap();
+        let sid_e2 = engine.allocate_session_id().await.unwrap();
+
+        // 1. Acquire priority 80 lease via custom <acquire-lease> RPC
+        let acq_rpc = format!(
+            "<rpc xmlns=\"{NETCONF_BASE_NS}\" message-id=\"701\">\
+               <acquire-lease xmlns=\"{PROVENANCE_NS}\">\
+                 <target>/demo-nrcelldu:managed-element/NRCellDU[id='cell-1']</target>\
+                 <owner-origin>sat-obc</owner-origin>\
+                 <priority>80</priority>\
+                 <ttl-secs>120</ttl-secs>\
+               </acquire-lease>\
+             </rpc>"
+        );
+        assert!(handle_rpc(&acq_rpc, &engine, "sat-ctrl", sid_sat, None)
+            .await
+            .reply_xml
+            .contains("<ok/>"));
+
+        // 2. Lower-priority SMO rApp blocked with lease-priority-conflict
+        let low_edit = format!(
+            "<rpc xmlns=\"{NETCONF_BASE_NS}\" message-id=\"702\" writer-origin=\"smo-rapp\" priority=\"20\">\
+               <edit-config><target><running/></target><config>\
+                 <managed-element xmlns=\"urn:demo:o1:nrcelldu\">\
+                   <NRCellDU><id>cell-1</id><attributes><administrativeState>UNLOCKED</administrativeState></attributes></NRCellDU>\
+                 </managed-element>\
+               </config></edit-config>\
+             </rpc>"
+        );
+        let low_res = handle_rpc(&low_edit, &engine, "rapp-energy", sid_rapp, None).await;
+        assert!(low_res.reply_xml.contains("<error-type>application</error-type>"));
+        assert!(low_res.reply_xml.contains("<error-tag>operation-failed</error-tag>"));
+        assert!(low_res.reply_xml.contains("<error-app-tag>lease-priority-conflict</error-app-tag>"));
+
+        // 3. Higher-priority e2-xapp override succeeds
+        let high_edit = format!(
+            "<rpc xmlns=\"{NETCONF_BASE_NS}\" message-id=\"703\" writer-origin=\"e2-xapp\" priority=\"95\">\
+               <edit-config><target><running/></target><config>\
+                 <managed-element xmlns=\"urn:demo:o1:nrcelldu\">\
+                   <NRCellDU><id>cell-1</id><attributes><administrativeState>UNLOCKED</administrativeState></attributes></NRCellDU>\
+                 </managed-element>\
+               </config></edit-config>\
+             </rpc>"
+        );
+        assert!(handle_rpc(&high_edit, &engine, "ric-xapp", sid_e2, None)
+            .await
+            .reply_xml
+            .contains("<ok/>"));
+
+        // 4. Release lease via <release-lease> -> lower-priority SMO rApp now succeeds
+        let rel_rpc = format!(
+            "<rpc xmlns=\"{NETCONF_BASE_NS}\" message-id=\"704\">\
+               <release-lease xmlns=\"{PROVENANCE_NS}\">\
+                 <target>/demo-nrcelldu:managed-element/NRCellDU[id='cell-1']</target>\
+                 <owner-origin>sat-obc</owner-origin>\
+               </release-lease>\
+             </rpc>"
+        );
+        assert!(handle_rpc(&rel_rpc, &engine, "sat-ctrl", sid_sat, None)
+            .await
+            .reply_xml
+            .contains("<ok/>"));
+        assert!(handle_rpc(&low_edit, &engine, "rapp-energy", sid_rapp, None)
+            .await
+            .reply_xml
+            .contains("<ok/>"));
+
+        // 5. Acquire lease via <edit-config> with <leases xmlns="urn:mgunjan:o1-netconfd-rs:provenance:1.0">
+        let edit_lease_rpc = format!(
+            "<rpc xmlns=\"{NETCONF_BASE_NS}\" message-id=\"705\">\
+               <edit-config><target><running/></target><config>\
+                 <leases xmlns=\"{PROVENANCE_NS}\">\
+                   <lease>\
+                     <target>cell-1</target>\
+                     <owner-origin>e2-xapp</owner-origin>\
+                     <priority>60</priority>\
+                     <ttl-secs>60</ttl-secs>\
+                   </lease>\
+                 </leases>\
+               </config></edit-config>\
+             </rpc>"
+        );
+        assert!(handle_rpc(&edit_lease_rpc, &engine, "ric-xapp", sid_e2, None)
+            .await
+            .reply_xml
+            .contains("<ok/>"));
+        let blocked_again = handle_rpc(&low_edit, &engine, "rapp-energy", sid_rapp, None).await;
+        assert!(blocked_again.reply_xml.contains("<error-app-tag>lease-priority-conflict</error-app-tag>"));
     }
 }

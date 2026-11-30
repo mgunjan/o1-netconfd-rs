@@ -883,4 +883,161 @@ mod tests {
         let _ = sess_wr.disconnect(russh::Disconnect::ByApplication, "done", "en").await;
         srv_task.abort();
     }
+
+    #[tokio::test]
+    async fn ssh_wire_concurrent_rapps_if_match_zero_silent_clobbers() {
+        let dir = tempdir().unwrap();
+        let engine = DatastoreEngine::open(dir.path().join("state.json"), false).unwrap();
+
+        let mut users = HashMap::new();
+        users.insert("rapp-energy".to_string(), "energypass".to_string());
+        users.insert("rapp-mro".to_string(), "mropass".to_string());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = Arc::new(build_server_config().unwrap());
+        let mut srv = NetconfSshServer {
+            engine: engine.clone(),
+            users: Arc::new(users),
+        };
+        let srv_task = tokio::spawn(async move {
+            let _ = srv.run_on_socket(config, &listener).await;
+        });
+
+        let connect_rapp = |user: &'static str, pass: &'static str| async move {
+            let mut session = timeout(
+                Duration::from_secs(5),
+                russh::client::connect(Arc::new(russh::client::Config::default()), addr, TestClient),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(session.authenticate_password(user, pass).await.unwrap());
+            let mut channel = session.channel_open_session().await.unwrap();
+            channel.request_subsystem(true, "netconf").await.unwrap();
+            let mut rx_buf = Vec::new();
+            let hello = read_netconf_frame(&mut channel, &mut rx_buf, FramingMode::Base10).await;
+            assert!(hello.contains(crate::rpc::CAP_TXID));
+            let client_hello = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                 <hello xmlns=\"{NETCONF_BASE_NS}\">\
+                   <capabilities>\
+                     <capability>urn:ietf:params:netconf:base:1.0</capability>\
+                     <capability>urn:ietf:params:netconf:base:1.1</capability>\
+                   </capabilities>\
+                 </hello>"
+            );
+            channel
+                .data(&encode_frame(&client_hello, FramingMode::Base10)[..])
+                .await
+                .unwrap();
+            (session, channel, rx_buf)
+        };
+
+        let (sess_e, mut ch_e, mut rx_e) = connect_rapp("rapp-energy", "energypass").await;
+        let (sess_m, mut ch_m, mut rx_m) = connect_rapp("rapp-mro", "mropass").await;
+
+        // Seed cell-1 baseline with tx-id="tx-init-cell1"
+        let seed_rpc = format!(
+            "<rpc xmlns=\"{NETCONF_BASE_NS}\" message-id=\"1\" tx-id=\"tx-init-cell1\" writer-origin=\"smo-rapp\">\
+               <edit-config><target><running/></target><config>\
+                 <managed-element xmlns=\"urn:demo:o1:nrcelldu\">\
+                   <NRCellDU><id>cell-1</id><attributes><administrativeState>LOCKED</administrativeState></attributes></NRCellDU>\
+                 </managed-element>\
+               </config></edit-config>\
+             </rpc>"
+        );
+        assert!(send_rpc(&mut ch_m, &mut rx_m, &seed_rpc).await.contains("<ok/>"));
+
+        // Both rApps read cell-1 provenance concurrently and observe o1p:tx-id="tx-init-cell1"
+        let get_prov = format!(
+            "<rpc xmlns=\"{NETCONF_BASE_NS}\" message-id=\"2\">\
+               <get-config><source><running/></source><with-provenance/></get-config>\
+             </rpc>"
+        );
+        let (read_e, read_m) = tokio::join!(
+            send_rpc(&mut ch_e, &mut rx_e, &get_prov),
+            send_rpc(&mut ch_m, &mut rx_m, &get_prov),
+        );
+        assert!(read_e.contains("o1p:tx-id=\"tx-init-cell1\""));
+        assert!(read_m.contains("o1p:tx-id=\"tx-init-cell1\""));
+
+        // Both rApps race concurrently on cell-1 with if-match="tx-init-cell1"
+        let race_energy = format!(
+            "<rpc xmlns=\"{NETCONF_BASE_NS}\" message-id=\"3\" tx-id=\"tx-energy-1\" writer-origin=\"smo-rapp\">\
+               <edit-config if-match=\"tx-init-cell1\"><target><running/></target><config>\
+                 <managed-element xmlns=\"urn:demo:o1:nrcelldu\">\
+                   <NRCellDU><id>cell-1</id><attributes><administrativeState>SHUTTINGDOWN</administrativeState></attributes></NRCellDU>\
+                 </managed-element>\
+               </config></edit-config>\
+             </rpc>"
+        );
+        let race_mro = format!(
+            "<rpc xmlns=\"{NETCONF_BASE_NS}\" message-id=\"3\" tx-id=\"tx-mro-1\" writer-origin=\"smo-rapp\">\
+               <edit-config if-match=\"tx-init-cell1\"><target><running/></target><config>\
+                 <managed-element xmlns=\"urn:demo:o1:nrcelldu\">\
+                   <NRCellDU><id>cell-1</id><attributes><administrativeState>UNLOCKED</administrativeState></attributes></NRCellDU>\
+                 </managed-element>\
+               </config></edit-config>\
+             </rpc>"
+        );
+        let (reply_e, reply_m) = tokio::join!(
+            send_rpc(&mut ch_e, &mut rx_e, &race_energy),
+            send_rpc(&mut ch_m, &mut rx_m, &race_mro),
+        );
+
+        let e_ok = reply_e.contains("<ok/>");
+        let m_ok = reply_m.contains("<ok/>");
+        assert_ne!(
+            e_ok, m_ok,
+            "Exactly one racing rApp must win; energy={reply_e}, mro={reply_m}"
+        );
+
+        let (winner_state, winner_tx, winner_owner, loser_reply) = if e_ok {
+            ("SHUTTINGDOWN", "tx-energy-1", "rapp-energy", &reply_m)
+        } else {
+            ("UNLOCKED", "tx-mro-1", "rapp-mro", &reply_e)
+        };
+        assert!(loser_reply.contains("<error-type>application</error-type>"));
+        assert!(loser_reply.contains("<error-tag>operation-failed</error-tag>"));
+        assert!(loser_reply.contains("<error-app-tag>txid-mismatch</error-app-tag>"));
+
+        // Verify zero silent clobbers: running still reflects the exact winner
+        let verify_read = send_rpc(&mut ch_m, &mut rx_m, &get_prov).await;
+        assert!(verify_read.contains(winner_state));
+        assert!(verify_read.contains(&format!("o1p:tx-id=\"{winner_tx}\"")));
+        assert!(verify_read.contains(&format!("o1p:owner=\"{winner_owner}\"")));
+
+        // Verify priority lease arbitration over SSH2 wire as well
+        let acq_lease = format!(
+            "<rpc xmlns=\"{NETCONF_BASE_NS}\" message-id=\"4\">\
+               <acquire-lease xmlns=\"{}\">\
+                 <target>cell-1</target>\
+                 <owner-origin>smo-rapp</owner-origin>\
+                 <priority>75</priority>\
+                 <ttl-secs>60</ttl-secs>\
+               </acquire-lease>\
+             </rpc>",
+            crate::datastore::PROVENANCE_NS
+        );
+        assert!(send_rpc(&mut ch_m, &mut rx_m, &acq_lease)
+            .await
+            .contains("<ok/>"));
+
+        let blocked_e = format!(
+            "<rpc xmlns=\"{NETCONF_BASE_NS}\" message-id=\"5\" tx-id=\"tx-energy-2\" writer-origin=\"smo-rapp\" priority=\"10\">\
+               <edit-config if-match=\"{winner_tx}\"><target><running/></target><config>\
+                 <managed-element xmlns=\"urn:demo:o1:nrcelldu\">\
+                   <NRCellDU><id>cell-1</id><attributes><administrativeState>LOCKED</administrativeState></attributes></NRCellDU>\
+                 </managed-element>\
+               </config></edit-config>\
+             </rpc>"
+        );
+        let blocked_reply = send_rpc(&mut ch_e, &mut rx_e, &blocked_e).await;
+        assert!(blocked_reply.contains("<error-app-tag>lease-priority-conflict</error-app-tag>"));
+
+        let _ = sess_e.disconnect(russh::Disconnect::ByApplication, "done", "en").await;
+        let _ = sess_m.disconnect(russh::Disconnect::ByApplication, "done", "en").await;
+        srv_task.abort();
+    }
 }

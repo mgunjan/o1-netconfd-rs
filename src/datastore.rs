@@ -52,12 +52,21 @@ impl FailPersistMode {
 pub struct NetconfError {
     pub error_type: &'static str,
     pub error_tag: &'static str,
+    pub error_app_tag: Option<&'static str>,
     pub message: String,
 }
 
 impl std::fmt::Display for NetconfError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "[{}/{}] {}", self.error_type, self.error_tag, self.message)
+        if let Some(app_tag) = self.error_app_tag {
+            write!(
+                f,
+                "[{}/{}/{}] {}",
+                self.error_type, self.error_tag, app_tag, self.message
+            )
+        } else {
+            write!(f, "[{}/{}] {}", self.error_type, self.error_tag, self.message)
+        }
     }
 }
 
@@ -68,6 +77,7 @@ impl NetconfError {
         Self {
             error_type: "protocol",
             error_tag: "invalid-value",
+            error_app_tag: None,
             message: msg.into(),
         }
     }
@@ -76,6 +86,7 @@ impl NetconfError {
         Self {
             error_type: "protocol",
             error_tag: "lock-denied",
+            error_app_tag: None,
             message: msg.into(),
         }
     }
@@ -84,6 +95,7 @@ impl NetconfError {
         Self {
             error_type: "protocol",
             error_tag: "access-denied",
+            error_app_tag: None,
             message: msg.into(),
         }
     }
@@ -92,16 +104,40 @@ impl NetconfError {
         Self {
             error_type: "application",
             error_tag: "operation-failed",
+            error_app_tag: None,
+            message: msg.into(),
+        }
+    }
+
+    pub fn txid_mismatch(msg: impl Into<String>) -> Self {
+        Self {
+            error_type: "application",
+            error_tag: "operation-failed",
+            error_app_tag: Some("txid-mismatch"),
+            message: msg.into(),
+        }
+    }
+
+    pub fn lease_priority_conflict(msg: impl Into<String>) -> Self {
+        Self {
+            error_type: "application",
+            error_tag: "operation-failed",
+            error_app_tag: Some("lease-priority-conflict"),
             message: msg.into(),
         }
     }
 
     pub fn to_rpc_error_xml(&self) -> String {
+        let app_tag_xml = self
+            .error_app_tag
+            .map(|t| format!("<error-app-tag>{}</error-app-tag>", xml_escape(t)))
+            .unwrap_or_default();
         format!(
             "<rpc-error>\
                <error-type>{}</error-type>\
                <error-tag>{}</error-tag>\
                <error-severity>error</error-severity>\
+               {app_tag_xml}\
                <error-message>{}</error-message>\
              </rpc-error>",
             xml_escape(self.error_type),
@@ -127,6 +163,7 @@ pub enum ChangedBy {
 pub enum WriterOrigin {
     #[default]
     O1Client,
+    SmoRapp,
     ServerRollback,
     E2Xapp,
     RanController,
@@ -139,6 +176,7 @@ impl WriterOrigin {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::O1Client => "o1-client",
+            Self::SmoRapp => "smo-rapp",
             Self::ServerRollback => "server-rollback",
             Self::E2Xapp => "e2-xapp",
             Self::RanController => "ran-controller",
@@ -151,6 +189,7 @@ impl WriterOrigin {
     pub fn parse_str(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "o1-client" | "o1_client" | "o1" => Some(Self::O1Client),
+            "smo-rapp" | "smo_rapp" => Some(Self::SmoRapp),
             "server-rollback" | "server_rollback" | "server" => Some(Self::ServerRollback),
             "e2-xapp" | "e2_xapp" | "e2" => Some(Self::E2Xapp),
             "ran-controller" | "ran_controller" | "son" => Some(Self::RanController),
@@ -283,6 +322,10 @@ pub struct ObjectEdit {
     pub carrier_freq_ghz: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sensing_prb_budget_pct: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_match: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub leaf_if_match: BTreeMap<String, String>,
 }
 
 impl Default for ObjectEdit {
@@ -306,11 +349,14 @@ impl ObjectEdit {
             bandwidth_mhz: None,
             carrier_freq_ghz: None,
             sensing_prb_budget_pct: None,
+            if_match: None,
+            leaf_if_match: BTreeMap::new(),
         }
     }
 }
 
-/// Optional IETF transaction-id, W3C traceparent, and control-loop `writer-origin`.
+/// Optional IETF transaction-id, conditional If-Match, lease priority/TTL,
+/// W3C traceparent, and control-loop `writer-origin`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WriteMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -319,6 +365,184 @@ pub struct WriteMeta {
     pub traceparent: Option<String>,
     #[serde(default)]
     pub writer_origin: WriterOrigin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_match: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_ttl_secs: Option<u64>,
+}
+
+/// O-RAN WG2 priority lease binding a configuration subtree to a control-loop principal/origin.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SubtreeLease {
+    pub target: String,
+    pub owner_principal: String,
+    pub owner_origin: WriterOrigin,
+    pub priority: u8,
+    pub acquired_at_ms: i64,
+    pub expires_at_ms: i64,
+}
+
+impl SubtreeLease {
+    pub fn is_active_at(&self, now_ms: i64) -> bool {
+        now_ms < self.expires_at_ms
+    }
+}
+
+/// Priority lease table with deterministic epoch-ms expiry and O-RAN WG2 conflict arbitration.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LeaseTable {
+    #[serde(default)]
+    pub leases: BTreeMap<String, SubtreeLease>,
+}
+
+impl LeaseTable {
+    pub fn prune_expired(&mut self, now_ms: i64) {
+        self.leases.retain(|_, lease| lease.is_active_at(now_ms));
+    }
+
+    pub fn active_leases_at(&self, now_ms: i64) -> Vec<SubtreeLease> {
+        self.leases
+            .values()
+            .filter(|lease| lease.is_active_at(now_ms))
+            .cloned()
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_lease_conflict(
+        &self,
+        target_path: &str,
+        kind: Option<ManagedFunctionKind>,
+        id: Option<&str>,
+        writer_principal: &str,
+        writer_origin: WriterOrigin,
+        writer_priority: u8,
+        now_ms: i64,
+    ) -> Result<(), NetconfError> {
+        for lease in self.leases.values() {
+            if !lease.is_active_at(now_ms) {
+                continue;
+            }
+            if !lease_covers_target(&lease.target, target_path, kind, id) {
+                continue;
+            }
+            let same_holder =
+                lease.owner_principal == writer_principal && lease.owner_origin == writer_origin;
+            if same_holder {
+                continue;
+            }
+            if writer_priority < lease.priority {
+                return Err(NetconfError::lease_priority_conflict(format!(
+                    "Write to '{}' blocked by active priority lease on '{}' held by '{}' ({}) with priority {} > incoming priority {}",
+                    target_path,
+                    lease.target,
+                    lease.owner_principal,
+                    lease.owner_origin.as_str(),
+                    lease.priority,
+                    writer_priority,
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn acquire_lease(
+        &mut self,
+        target: impl Into<String>,
+        owner_principal: impl Into<String>,
+        owner_origin: WriterOrigin,
+        priority: u8,
+        ttl: std::time::Duration,
+        now_ms: i64,
+    ) -> Result<SubtreeLease, NetconfError> {
+        let target = target.into().trim().to_string();
+        if target.is_empty() {
+            return Err(NetconfError::invalid_value("Lease target must not be empty"));
+        }
+        let owner_principal = owner_principal.into();
+        if owner_principal.trim().is_empty() {
+            return Err(NetconfError::invalid_value(
+                "Lease owner_principal must not be empty",
+            ));
+        }
+        self.prune_expired(now_ms);
+
+        let (req_kind, req_id) = extract_kind_and_id_from_target(&target);
+        for existing in self.leases.values() {
+            if !existing.is_active_at(now_ms) {
+                continue;
+            }
+            if !leases_overlap(&existing.target, &target, req_kind, req_id.as_deref()) {
+                continue;
+            }
+            let same_holder = existing.owner_principal == owner_principal
+                && existing.owner_origin == owner_origin;
+            if !same_holder && priority < existing.priority {
+                return Err(NetconfError::lease_priority_conflict(format!(
+                    "Cannot acquire priority {} lease on '{}': active lease on '{}' held by '{}' ({}) has higher priority {}",
+                    priority,
+                    target,
+                    existing.target,
+                    existing.owner_principal,
+                    existing.owner_origin.as_str(),
+                    existing.priority,
+                )));
+            }
+        }
+
+        // Remove superseded leases covered by the newly acquired target
+        self.leases.retain(|existing_key, _| {
+            if existing_key == &target {
+                return false;
+            }
+            let (ek, eid) = extract_kind_and_id_from_target(existing_key);
+            !lease_covers_target(&target, existing_key, ek, eid.as_deref())
+        });
+
+        let ttl_ms = i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX);
+        let lease = SubtreeLease {
+            target: target.clone(),
+            owner_principal,
+            owner_origin,
+            priority,
+            acquired_at_ms: now_ms,
+            expires_at_ms: now_ms.saturating_add(ttl_ms),
+        };
+        self.leases.insert(target, lease.clone());
+        Ok(lease)
+    }
+
+    pub fn release_lease(
+        &mut self,
+        target: &str,
+        writer_principal: &str,
+        writer_origin: WriterOrigin,
+        writer_priority: u8,
+        now_ms: i64,
+    ) -> Result<bool, NetconfError> {
+        let target_key = target.trim();
+        self.prune_expired(now_ms);
+        if let Some(existing) = self.leases.get(target_key) {
+            let same_holder =
+                existing.owner_principal == writer_principal && existing.owner_origin == writer_origin;
+            if !same_holder && writer_priority < existing.priority {
+                return Err(NetconfError::lease_priority_conflict(format!(
+                    "Cannot release lease on '{}' held by '{}' ({}) with priority {} > incoming priority {}",
+                    existing.target,
+                    existing.owner_principal,
+                    existing.owner_origin.as_str(),
+                    existing.priority,
+                    writer_priority,
+                )));
+            }
+            self.leases.remove(target_key);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
 }
 
 /// Per-leaf RFC 7952 causal ownership metadata persisted alongside running state.
@@ -482,6 +706,8 @@ pub struct PersistedStore {
     pub running_provenance: BTreeMap<String, LeafProvenance>,
     #[serde(default)]
     pub generic_modules: BTreeMap<String, GenericXmlRecord>,
+    #[serde(default)]
+    pub leases: LeaseTable,
     pub pending_commit: PendingCommitState,
     pub notifications: Vec<NotificationRecord>,
 }
@@ -498,6 +724,7 @@ impl Default for PersistedStore {
             running_cu_objects: BTreeMap::new(),
             running_provenance: BTreeMap::new(),
             generic_modules: BTreeMap::new(),
+            leases: LeaseTable::default(),
             pending_commit: PendingCommitState::Idle,
             notifications: Vec::new(),
         }
@@ -513,6 +740,8 @@ struct DatastoreSnapshot {
     candidate_provenance: BTreeMap<String, LeafProvenance>,
     candidate_generic_modules: BTreeMap<String, GenericXmlRecord>,
     candidate_dirty: std::collections::BTreeSet<String>,
+    candidate_if_match: BTreeMap<String, String>,
+    candidate_priority: BTreeMap<String, u8>,
 }
 
 impl DatastoreSnapshot {
@@ -530,6 +759,8 @@ impl DatastoreSnapshot {
             candidate_provenance,
             candidate_generic_modules,
             candidate_dirty: std::collections::BTreeSet::new(),
+            candidate_if_match: BTreeMap::new(),
+            candidate_priority: BTreeMap::new(),
         }
     }
 }
@@ -777,6 +1008,127 @@ impl DatastoreEngine {
         guard.register_yang_str(raw_yang)
     }
 
+    /// Acquire a priority lease on `target` using the current wall-clock time.
+    pub async fn acquire_lease(
+        &self,
+        target: &str,
+        owner_principal: &str,
+        owner_origin: WriterOrigin,
+        priority: u8,
+        ttl: std::time::Duration,
+    ) -> Result<SubtreeLease, NetconfError> {
+        self.acquire_lease_at(
+            target,
+            owner_principal,
+            owner_origin,
+            priority,
+            ttl,
+            Utc::now().timestamp_millis(),
+        )
+        .await
+    }
+
+    /// Acquire a priority lease at an explicit `now_ms` epoch timestamp (deterministic testing).
+    pub async fn acquire_lease_at(
+        &self,
+        target: &str,
+        owner_principal: &str,
+        owner_origin: WriterOrigin,
+        priority: u8,
+        ttl: std::time::Duration,
+        now_ms: i64,
+    ) -> Result<SubtreeLease, NetconfError> {
+        let mut guard = self.inner.lock().await;
+        let prev_len = guard.snapshot.persisted.notifications.len();
+        let mut staged = guard.snapshot.clone();
+        let lease = staged.persisted.leases.acquire_lease(
+            target,
+            owner_principal,
+            owner_origin,
+            priority,
+            ttl,
+            now_ms,
+        )?;
+        self.commit_staged(&mut guard, staged, prev_len)
+            .map_err(|e| NetconfError::operation_failed(e.to_string()))?;
+        Ok(lease)
+    }
+
+    /// Release an existing priority lease on `target` using the current wall-clock time.
+    pub async fn release_lease(
+        &self,
+        target: &str,
+        writer_principal: &str,
+        writer_origin: WriterOrigin,
+        writer_priority: u8,
+    ) -> Result<bool, NetconfError> {
+        self.release_lease_at(
+            target,
+            writer_principal,
+            writer_origin,
+            writer_priority,
+            Utc::now().timestamp_millis(),
+        )
+        .await
+    }
+
+    /// Release an existing priority lease on `target` at an explicit `now_ms` epoch timestamp.
+    pub async fn release_lease_at(
+        &self,
+        target: &str,
+        writer_principal: &str,
+        writer_origin: WriterOrigin,
+        writer_priority: u8,
+        now_ms: i64,
+    ) -> Result<bool, NetconfError> {
+        let mut guard = self.inner.lock().await;
+        let prev_len = guard.snapshot.persisted.notifications.len();
+        let mut staged = guard.snapshot.clone();
+        let removed = staged.persisted.leases.release_lease(
+            target,
+            writer_principal,
+            writer_origin,
+            writer_priority,
+            now_ms,
+        )?;
+        if removed {
+            self.commit_staged(&mut guard, staged, prev_len)
+                .map_err(|e| NetconfError::operation_failed(e.to_string()))?;
+        }
+        Ok(removed)
+    }
+
+    /// Check whether an incoming write to `target_path` conflicts with any active higher-priority lease.
+    pub async fn check_lease_conflict(
+        &self,
+        target_path: &str,
+        writer_principal: &str,
+        writer_origin: WriterOrigin,
+        writer_priority: u8,
+    ) -> Result<(), NetconfError> {
+        let guard = self.inner.lock().await;
+        let (kind, id) = extract_kind_and_id_from_target(target_path);
+        guard.snapshot.persisted.leases.check_lease_conflict(
+            target_path,
+            kind,
+            id.as_deref(),
+            writer_principal,
+            writer_origin,
+            writer_priority,
+            Utc::now().timestamp_millis(),
+        )
+    }
+
+    /// Return all non-expired active subtree leases.
+    pub async fn active_leases(&self) -> Vec<SubtreeLease> {
+        let guard = self.inner.lock().await;
+        guard
+            .snapshot
+            .persisted
+            .leases
+            .active_leases_at(Utc::now().timestamp_millis())
+    }
+
     /// Persist a generic YANG-validated XML subtree (`o-ran-sync` or any custom loaded `.yang` module)
     /// into `candidate` or `running` with full `redb` ACID durability and causal provenance!
     pub async fn edit_generic_xml_with_identity(
@@ -793,14 +1145,7 @@ impl DatastoreEngine {
             return Err(NetconfError::invalid_value("Empty generic config payload"));
         }
         let now = Utc::now();
-        let prov = LeafProvenance {
-            owner_principal: identity.username.clone(),
-            owner_session_id: session_id,
-            writer_origin: meta.writer_origin,
-            tx_id: meta.tx_id.clone(),
-            traceparent: meta.traceparent.clone(),
-            updated_at: now,
-        };
+        let now_ms = now.timestamp_millis();
         for el in &elems {
             let path = format!("/{}", el.name);
             self.nacm
@@ -808,11 +1153,68 @@ impl DatastoreEngine {
         }
 
         let mut guard = self.inner.lock().await;
+        let incoming_priority = meta.priority.unwrap_or(0);
+
+        for el in &elems {
+            let ns = el.namespace.clone().unwrap_or_default();
+            let key = format!("{ns}:{}", el.name);
+            let path = format!("/{}", el.name);
+            guard.snapshot.persisted.leases.check_lease_conflict(
+                &path,
+                None,
+                None,
+                &identity.username,
+                meta.writer_origin,
+                incoming_priority,
+                now_ms,
+            )?;
+            let el_if_match = extract_if_match_from_xml_attrs(&el.raw_attrs);
+            if let Some(exp) = el_if_match.as_deref().or(meta.if_match.as_deref()) {
+                let actual = guard
+                    .snapshot
+                    .persisted
+                    .generic_modules
+                    .get(&key)
+                    .and_then(|r| r.provenance.tx_id.as_deref());
+                if actual != Some(exp) {
+                    return Err(NetconfError::txid_mismatch(format!(
+                        "If-Match tx-id mismatch on {path}: expected '{exp}', actual '{}'",
+                        actual.unwrap_or("<none>")
+                    )));
+                }
+            }
+        }
+
         match target {
             "candidate" => {
+                if let Some(holder) = guard.candidate_lock {
+                    if holder != session_id {
+                        return Err(NetconfError::lock_denied("Candidate datastore is locked"));
+                    }
+                }
+                let prov = LeafProvenance {
+                    owner_principal: identity.username.clone(),
+                    owner_session_id: session_id,
+                    writer_origin: meta.writer_origin,
+                    tx_id: meta.tx_id.clone(),
+                    traceparent: meta.traceparent.clone(),
+                    updated_at: now,
+                };
                 for el in elems {
                     let ns = el.namespace.clone().unwrap_or_default();
                     let key = format!("{ns}:{}", el.name);
+                    let el_if_match = extract_if_match_from_xml_attrs(&el.raw_attrs);
+                    if let Some(exp) = el_if_match.or_else(|| meta.if_match.clone()) {
+                        guard
+                            .snapshot
+                            .candidate_if_match
+                            .insert(format!("generic:{key}"), exp);
+                    } else {
+                        guard
+                            .snapshot
+                            .candidate_if_match
+                            .remove(&format!("generic:{key}"));
+                    }
                     guard.snapshot.candidate_generic_modules.insert(
                         key,
                         GenericXmlRecord {
@@ -826,19 +1228,47 @@ impl DatastoreEngine {
                 Ok(())
             }
             "running" => {
+                if let Some(holder) = guard.running_lock {
+                    if holder != session_id {
+                        return Err(NetconfError::lock_denied("Running datastore is locked"));
+                    }
+                }
                 let prev_len = guard.snapshot.persisted.notifications.len();
                 let mut staged = guard.snapshot.clone();
+                let effective_tx_id = meta
+                    .tx_id
+                    .clone()
+                    .or_else(|| Some(format!("tx-seq-{}", staged.persisted.commit_seq + 1)));
+                let prov = LeafProvenance {
+                    owner_principal: identity.username.clone(),
+                    owner_session_id: session_id,
+                    writer_origin: meta.writer_origin,
+                    tx_id: effective_tx_id.clone(),
+                    traceparent: meta.traceparent.clone(),
+                    updated_at: now,
+                };
                 let mut targets = Vec::new();
                 for el in elems {
                     let ns = el.namespace.clone().unwrap_or_default();
                     let key = format!("{ns}:{}", el.name);
+                    let path = format!("/{}", el.name);
+                    if let Some(ttl_secs) = meta.lease_ttl_secs {
+                        staged.persisted.leases.acquire_lease(
+                            &path,
+                            &identity.username,
+                            meta.writer_origin,
+                            incoming_priority,
+                            std::time::Duration::from_secs(ttl_secs),
+                            now_ms,
+                        )?;
+                    }
                     let rec = GenericXmlRecord {
                         namespace: ns,
                         root_tag: el.name.clone(),
                         raw_xml: el.to_xml(),
                         provenance: prov.clone(),
                     };
-                    targets.push(format!("/{}", el.name));
+                    targets.push(path);
                     staged.persisted.generic_modules.insert(key.clone(), rec.clone());
                     staged.candidate_generic_modules.insert(key, rec);
                 }
@@ -854,7 +1284,7 @@ impl DatastoreEngine {
                         datastore: "running".to_string(),
                         targets,
                         writer_origin: meta.writer_origin,
-                        tx_id: meta.tx_id,
+                        tx_id: effective_tx_id,
                         traceparent: meta.traceparent,
                     },
                 );
@@ -1434,14 +1864,8 @@ impl DatastoreEngine {
 
         let mut guard = self.inner.lock().await;
         let now = Utc::now();
-        let prov = LeafProvenance {
-            owner_principal: username.to_string(),
-            owner_session_id: session_id,
-            writer_origin: meta.writer_origin,
-            tx_id: meta.tx_id.clone(),
-            traceparent: meta.traceparent.clone(),
-            updated_at: now,
-        };
+        let now_ms = now.timestamp_millis();
+        let incoming_priority = meta.priority.unwrap_or(0);
 
         match target {
             "candidate" => {
@@ -1450,7 +1874,45 @@ impl DatastoreEngine {
                         return Err(NetconfError::lock_denied("Candidate datastore is locked"));
                     }
                 }
-                apply_edits_to_candidate(&mut guard.snapshot, edits, &prov);
+                check_edits_lease_conflict(
+                    &guard.snapshot.persisted.leases,
+                    edits,
+                    username,
+                    meta.writer_origin,
+                    incoming_priority,
+                    now_ms,
+                )?;
+                check_edits_if_match(&guard.snapshot.persisted.running_provenance, edits, &meta)?;
+                let prov = LeafProvenance {
+                    owner_principal: username.to_string(),
+                    owner_session_id: session_id,
+                    writer_origin: meta.writer_origin,
+                    tx_id: meta.tx_id.clone(),
+                    traceparent: meta.traceparent.clone(),
+                    updated_at: now,
+                };
+                if let Some(ttl_secs) = meta.lease_ttl_secs {
+                    let prev_len = guard.snapshot.persisted.notifications.len();
+                    let mut staged = guard.snapshot.clone();
+                    for edit in edits {
+                        let obj_path = object_target_path(edit.kind, &edit.id);
+                        staged.persisted.leases.acquire_lease(
+                            obj_path,
+                            username,
+                            meta.writer_origin,
+                            incoming_priority,
+                            std::time::Duration::from_secs(ttl_secs),
+                            now_ms,
+                        )?;
+                    }
+                    apply_edits_to_candidate(&mut staged, edits, &prov);
+                    record_candidate_preconditions(&mut staged, edits, &meta);
+                    self.commit_staged(&mut guard, staged, prev_len)
+                        .map_err(|e| NetconfError::operation_failed(e.to_string()))?;
+                } else {
+                    apply_edits_to_candidate(&mut guard.snapshot, edits, &prov);
+                    record_candidate_preconditions(&mut guard.snapshot, edits, &meta);
+                }
                 Ok(())
             }
             "running" => {
@@ -1459,19 +1921,56 @@ impl DatastoreEngine {
                         return Err(NetconfError::lock_denied("Running datastore is locked"));
                     }
                 }
+                check_edits_lease_conflict(
+                    &guard.snapshot.persisted.leases,
+                    edits,
+                    username,
+                    meta.writer_origin,
+                    incoming_priority,
+                    now_ms,
+                )?;
+                check_edits_if_match(&guard.snapshot.persisted.running_provenance, edits, &meta)?;
+
                 let prev_len = guard.snapshot.persisted.notifications.len();
                 let mut staged = guard.snapshot.clone();
+                if let Some(ttl_secs) = meta.lease_ttl_secs {
+                    for edit in edits {
+                        let obj_path = object_target_path(edit.kind, &edit.id);
+                        staged.persisted.leases.acquire_lease(
+                            obj_path,
+                            username,
+                            meta.writer_origin,
+                            incoming_priority,
+                            std::time::Duration::from_secs(ttl_secs),
+                            now_ms,
+                        )?;
+                    }
+                }
+                let effective_tx_id = meta
+                    .tx_id
+                    .clone()
+                    .or_else(|| Some(format!("tx-seq-{}", staged.persisted.commit_seq + 1)));
+                let prov = LeafProvenance {
+                    owner_principal: username.to_string(),
+                    owner_session_id: session_id,
+                    writer_origin: meta.writer_origin,
+                    tx_id: effective_tx_id.clone(),
+                    traceparent: meta.traceparent.clone(),
+                    updated_at: now,
+                };
                 let changed_targets = apply_edits_to_running(&mut staged, edits, &prov);
 
                 // Phase 1 Southbound (`validate`) BEFORE durable `redb` commit!
                 let sb = self.southbound.read().await.clone();
+                let mut sb_meta = meta.clone();
+                sb_meta.tx_id = effective_tx_id.clone();
                 let sb_req = build_southbound_request(
                     &staged.persisted,
                     edits,
                     staged.persisted.commit_seq + 1,
                     username,
                     session_id,
-                    &meta,
+                    &sb_meta,
                 );
                 if !changed_targets.is_empty() {
                     if let Err(reason) = sb.validate(&sb_req).await {
@@ -1498,7 +1997,7 @@ impl DatastoreEngine {
                             datastore: "running".to_string(),
                             targets: changed_targets.clone(),
                             writer_origin: meta.writer_origin,
-                            tx_id: meta.tx_id,
+                            tx_id: effective_tx_id,
                             traceparent: meta.traceparent,
                         },
                     );
@@ -1650,6 +2149,8 @@ impl DatastoreEngine {
                     );
                 }
             } else {
+                let now_ms = Utc::now().timestamp_millis();
+                check_commit_preconditions(&guard.snapshot, username, &meta, now_ms)?;
                 let (changed_targets, resolved_meta) =
                     promote_candidate_to_running(&mut staged, username, session_id, &meta);
                 staged.persisted.pending_commit = PendingCommitState::Idle;
@@ -1687,6 +2188,9 @@ impl DatastoreEngine {
                 .map_err(|e| NetconfError::operation_failed(e.to_string()))?;
             return Ok(());
         }
+
+        let now_ms = Utc::now().timestamp_millis();
+        check_commit_preconditions(&guard.snapshot, username, &meta, now_ms)?;
 
         let sb = self.southbound.read().await.clone();
         let sb_changes = diff_southbound_changes(
@@ -2208,6 +2712,10 @@ pub fn verify_audit_chain_file(state_path: &Path) -> Result<AuditChainReport> {
     Ok(report)
 }
 
+fn object_target_path(kind: ManagedFunctionKind, id: &str) -> String {
+    format!("{}/{}[id='{id}']", kind.module_prefix(), kind.xml_tag())
+}
+
 fn leaf_target_path(kind: ManagedFunctionKind, id: &str, attr: &str) -> String {
     format!(
         "{}/{}[id='{id}']/attributes/{attr}",
@@ -2226,6 +2734,391 @@ fn leaf_prov_key(kind: ManagedFunctionKind, id: &str, attr: &str) -> String {
     } else {
         format!("{}:{id}:{attr}", kind.xml_tag())
     }
+}
+
+fn parse_kind_xml_tag(tag: &str) -> Option<ManagedFunctionKind> {
+    match tag {
+        "GNBCUCPFunction" => Some(ManagedFunctionKind::GNBCUCPFunction),
+        "GNBCUUPFunction" => Some(ManagedFunctionKind::GNBCUUPFunction),
+        "NRCellCU" => Some(ManagedFunctionKind::NRCellCU),
+        "NRCellDU" => Some(ManagedFunctionKind::NRCellDU),
+        "NTNFunction" => Some(ManagedFunctionKind::NTNFunction),
+        "ISACFunction" => Some(ManagedFunctionKind::ISACFunction),
+        _ => None,
+    }
+}
+
+fn leaf_target_info_from_prov_key(leaf_key: &str) -> (String, Option<ManagedFunctionKind>, Option<String>) {
+    if let Some((tag, rest)) = leaf_key.split_once(':') {
+        if let Some((id, attr)) = rest.rsplit_once(':') {
+            if let Some(kind) = parse_kind_xml_tag(tag) {
+                return (leaf_target_path(kind, id, attr), Some(kind), Some(id.to_string()));
+            }
+        }
+    }
+    (
+        leaf_target_path(ManagedFunctionKind::NRCellDU, leaf_key, "administrativeState"),
+        Some(ManagedFunctionKind::NRCellDU),
+        Some(leaf_key.to_string()),
+    )
+}
+
+fn extract_kind_and_id_from_target(target: &str) -> (Option<ManagedFunctionKind>, Option<String>) {
+    let norm = target.trim().replace('"', "'");
+    let kinds = [
+        ManagedFunctionKind::GNBCUCPFunction,
+        ManagedFunctionKind::GNBCUUPFunction,
+        ManagedFunctionKind::NRCellCU,
+        ManagedFunctionKind::NRCellDU,
+        ManagedFunctionKind::NTNFunction,
+        ManagedFunctionKind::ISACFunction,
+    ];
+    for kind in kinds {
+        let tag = kind.xml_tag();
+        let pred_prefix = format!("{tag}[id='");
+        if let Some(pos) = norm.find(&pred_prefix) {
+            let after = &norm[pos + pred_prefix.len()..];
+            if let Some(end) = after.find('\'') {
+                return (Some(kind), Some(after[..end].to_string()));
+            }
+        }
+        let slash_prefix = format!("{tag}/");
+        if let Some(pos) = norm.find(&slash_prefix) {
+            let after = &norm[pos + slash_prefix.len()..];
+            let id = after.split('/').next().unwrap_or("").trim();
+            if !id.is_empty() {
+                return (Some(kind), Some(id.to_string()));
+            }
+        }
+    }
+    if !norm.is_empty() && !norm.contains('/') && !norm.contains('[') {
+        return (None, Some(norm));
+    }
+    (None, None)
+}
+
+fn lease_covers_target(
+    lease_target: &str,
+    edit_target_path: &str,
+    edit_kind: Option<ManagedFunctionKind>,
+    edit_id: Option<&str>,
+) -> bool {
+    let lt = lease_target.trim().replace('"', "'");
+    let ep = edit_target_path.trim().replace('"', "'");
+    if lt == "/" {
+        return true;
+    }
+    if ep == lt || ep.starts_with(&format!("{lt}/")) {
+        return true;
+    }
+    let lt_no_dbl = lt.strip_prefix("//").unwrap_or(&lt);
+    if !lt.contains('/') && !lt.contains('[') {
+        if let Some(eid) = edit_id {
+            if lt == eid {
+                return true;
+            }
+        }
+    }
+    if let (Some(k), Some(eid)) = (edit_kind, edit_id) {
+        let tag = k.xml_tag();
+        let pred = format!("{tag}[id='{eid}']");
+        let slash = format!("{tag}/{eid}");
+        if lt_no_dbl == pred || lt_no_dbl == slash {
+            return true;
+        }
+        if lt_no_dbl.starts_with(&format!("{pred}/")) && ep.contains(&pred) {
+            let suffix = &lt_no_dbl[pred.len()..];
+            if let Some(pos) = ep.find(&pred) {
+                let ep_from_obj = &ep[pos + pred.len()..];
+                if ep_from_obj == suffix || ep_from_obj.starts_with(&format!("{suffix}/")) {
+                    return true;
+                }
+            }
+        }
+    }
+    if lt.starts_with('/') && !lt.starts_with("//") {
+        let lt_stripped: Vec<&str> = lt
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(|s| s.split(':').next_back().unwrap_or(s))
+            .collect();
+        let ep_stripped: Vec<&str> = ep
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(|s| s.split(':').next_back().unwrap_or(s))
+            .collect();
+        if !lt_stripped.is_empty() && ep_stripped.starts_with(&lt_stripped) {
+            return true;
+        }
+    }
+    false
+}
+
+fn leases_overlap(
+    a_target: &str,
+    b_target: &str,
+    b_kind: Option<ManagedFunctionKind>,
+    b_id: Option<&str>,
+) -> bool {
+    let (a_kind, a_id) = extract_kind_and_id_from_target(a_target);
+    lease_covers_target(a_target, b_target, b_kind, b_id)
+        || lease_covers_target(b_target, a_target, a_kind, a_id.as_deref())
+}
+
+fn extract_if_match_from_xml_attrs(raw_attrs: &[(String, String)]) -> Option<String> {
+    raw_attrs
+        .iter()
+        .find(|(k, _)| {
+            let local = k.rsplit(':').next().unwrap_or(k);
+            matches!(local, "if-match" | "etag")
+        })
+        .map(|(_, v)| v.clone())
+}
+
+fn edit_targeted_leaves(edit: &ObjectEdit) -> Vec<&'static str> {
+    let mut leaves = Vec::new();
+    if edit.administrative_state.is_some() {
+        leaves.push("administrativeState");
+    }
+    if edit.rrm_policy_id.is_some() {
+        leaves.push("rrmPolicyId");
+    }
+    if edit.orbit_type.is_some() {
+        leaves.push("orbitType");
+    }
+    if edit.altitude_km.is_some() {
+        leaves.push("altitudeKm");
+    }
+    if edit.min_elevation_deg.is_some() {
+        leaves.push("minElevationDeg");
+    }
+    if edit.beam_footprint_mode.is_some() {
+        leaves.push("beamFootprintMode");
+    }
+    if edit.sensing_mode.is_some() {
+        leaves.push("sensingMode");
+    }
+    if edit.bandwidth_mhz.is_some() {
+        leaves.push("bandwidthMhz");
+    }
+    if edit.carrier_freq_ghz.is_some() {
+        leaves.push("carrierFreqGhz");
+    }
+    if edit.sensing_prb_budget_pct.is_some() {
+        leaves.push("sensingPrbBudgetPct");
+    }
+    leaves
+}
+
+fn check_edits_lease_conflict(
+    leases: &LeaseTable,
+    edits: &[ObjectEdit],
+    writer_principal: &str,
+    writer_origin: WriterOrigin,
+    writer_priority: u8,
+    now_ms: i64,
+) -> Result<(), NetconfError> {
+    for edit in edits {
+        for leaf in edit_targeted_leaves(edit) {
+            let path = leaf_target_path(edit.kind, &edit.id, leaf);
+            leases.check_lease_conflict(
+                &path,
+                Some(edit.kind),
+                Some(&edit.id),
+                writer_principal,
+                writer_origin,
+                writer_priority,
+                now_ms,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn check_edits_if_match(
+    running_provenance: &BTreeMap<String, LeafProvenance>,
+    edits: &[ObjectEdit],
+    meta: &WriteMeta,
+) -> Result<(), NetconfError> {
+    for edit in edits {
+        for leaf in edit_targeted_leaves(edit) {
+            let expected = edit
+                .leaf_if_match
+                .get(leaf)
+                .or(edit.if_match.as_ref())
+                .or(meta.if_match.as_ref());
+            if let Some(exp) = expected {
+                let key = leaf_prov_key(edit.kind, &edit.id, leaf);
+                let actual = running_provenance.get(&key).and_then(|p| p.tx_id.as_deref());
+                if actual != Some(exp.as_str()) {
+                    return Err(NetconfError::txid_mismatch(format!(
+                        "If-Match tx-id mismatch on {}: expected '{}', actual '{}'",
+                        leaf_target_path(edit.kind, &edit.id, leaf),
+                        exp,
+                        actual.unwrap_or("<none>")
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn record_candidate_preconditions(
+    snap: &mut DatastoreSnapshot,
+    edits: &[ObjectEdit],
+    meta: &WriteMeta,
+) {
+    for edit in edits {
+        for leaf in edit_targeted_leaves(edit) {
+            let key = leaf_prov_key(edit.kind, &edit.id, leaf);
+            let expected = edit
+                .leaf_if_match
+                .get(leaf)
+                .or(edit.if_match.as_ref())
+                .or(meta.if_match.as_ref());
+            if let Some(exp) = expected {
+                snap.candidate_if_match.insert(key.clone(), exp.clone());
+            } else {
+                snap.candidate_if_match.remove(&key);
+            }
+            if let Some(prio) = meta.priority {
+                snap.candidate_priority.insert(key, prio);
+            } else {
+                snap.candidate_priority.remove(&key);
+            }
+        }
+    }
+}
+
+fn check_commit_preconditions(
+    snap: &DatastoreSnapshot,
+    username: &str,
+    commit_meta: &WriteMeta,
+    now_ms: i64,
+) -> Result<(), NetconfError> {
+    let changed_leaves = diff_changed_leaves(
+        &snap.persisted.running_cells,
+        &snap.persisted.running_du_ext,
+        &snap.persisted.running_cu_objects,
+        &snap.candidate_cells,
+        &snap.candidate_du_ext,
+        &snap.candidate_cu_objects,
+    );
+
+    let mut leaf_keys: std::collections::BTreeSet<String> =
+        changed_leaves.into_iter().map(|(k, _)| k).collect();
+    for k in &snap.candidate_dirty {
+        leaf_keys.insert(k.clone());
+    }
+    for k in snap.candidate_if_match.keys() {
+        if !k.starts_with("generic:") {
+            leaf_keys.insert(k.clone());
+        }
+    }
+
+    for leaf_key in &leaf_keys {
+        let (target_path, kind, id) = leaf_target_info_from_prov_key(leaf_key);
+        let cand_prov = snap.candidate_provenance.get(leaf_key);
+        let eff_origin = if commit_meta.writer_origin != WriterOrigin::O1Client {
+            commit_meta.writer_origin
+        } else {
+            cand_prov
+                .map(|p| p.writer_origin)
+                .unwrap_or(WriterOrigin::O1Client)
+        };
+        let eff_priority = commit_meta
+            .priority
+            .or_else(|| snap.candidate_priority.get(leaf_key).copied())
+            .unwrap_or(0);
+        snap.persisted.leases.check_lease_conflict(
+            &target_path,
+            kind,
+            id.as_deref(),
+            username,
+            eff_origin,
+            eff_priority,
+            now_ms,
+        )?;
+
+        let expected = commit_meta
+            .if_match
+            .as_ref()
+            .or_else(|| snap.candidate_if_match.get(leaf_key));
+        if let Some(exp) = expected {
+            let actual = snap
+                .persisted
+                .running_provenance
+                .get(leaf_key)
+                .and_then(|p| p.tx_id.as_deref());
+            if actual != Some(exp.as_str()) {
+                return Err(NetconfError::txid_mismatch(format!(
+                    "If-Match tx-id mismatch on {target_path}: expected '{exp}', actual '{}'",
+                    actual.unwrap_or("<none>")
+                )));
+            }
+        }
+    }
+
+    let mut generic_changed = false;
+    for (gkey, cand_rec) in &snap.candidate_generic_modules {
+        let run_rec = snap.persisted.generic_modules.get(gkey);
+        let changed = run_rec != Some(cand_rec);
+        let cand_key = format!("generic:{gkey}");
+        if changed || snap.candidate_if_match.contains_key(&cand_key) {
+            generic_changed = true;
+            let path = format!("/{}", cand_rec.root_tag);
+            let eff_origin = if commit_meta.writer_origin != WriterOrigin::O1Client {
+                commit_meta.writer_origin
+            } else {
+                cand_rec.provenance.writer_origin
+            };
+            snap.persisted.leases.check_lease_conflict(
+                &path,
+                None,
+                None,
+                username,
+                eff_origin,
+                commit_meta.priority.unwrap_or(0),
+                now_ms,
+            )?;
+            let expected = commit_meta
+                .if_match
+                .as_ref()
+                .or_else(|| snap.candidate_if_match.get(&cand_key));
+            if let Some(exp) = expected {
+                let actual = run_rec.and_then(|r| r.provenance.tx_id.as_deref());
+                if actual != Some(exp.as_str()) {
+                    return Err(NetconfError::txid_mismatch(format!(
+                        "If-Match tx-id mismatch on {path}: expected '{exp}', actual '{}'",
+                        actual.unwrap_or("<none>")
+                    )));
+                }
+            }
+        }
+    }
+
+    if leaf_keys.is_empty() && !generic_changed {
+        if let Some(ref exp) = commit_meta.if_match {
+            let any_match = snap
+                .persisted
+                .running_provenance
+                .values()
+                .any(|p| p.tx_id.as_deref() == Some(exp.as_str()))
+                || snap
+                    .persisted
+                    .generic_modules
+                    .values()
+                    .any(|r| r.provenance.tx_id.as_deref() == Some(exp.as_str()));
+            if !any_match {
+                return Err(NetconfError::txid_mismatch(format!(
+                    "If-Match tx-id mismatch on commit: expected '{exp}', no matching running tx-id found"
+                )));
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn has_any_edit_leaf(edit: &ObjectEdit) -> bool {
@@ -2341,6 +3234,8 @@ fn apply_rollback_snapshot(
     staged.candidate_cu_objects = rollback_cu_objects;
     staged.candidate_provenance = staged.persisted.running_provenance.clone();
     staged.candidate_dirty.clear();
+    staged.candidate_if_match.clear();
+    staged.candidate_priority.clear();
     staged.persisted.pending_commit = PendingCommitState::Idle;
 
     append_notification(
@@ -2680,6 +3575,7 @@ fn promote_candidate_to_running(
         &snap.candidate_cu_objects,
     );
 
+    let next_commit_seq = snap.persisted.commit_seq + 1;
     for (leaf_key, (_, new_val)) in &after_snap {
         let old_val = before_snap.get(leaf_key).and_then(|(_, v)| v.as_ref());
         let value_changed = old_val != new_val.as_ref();
@@ -2689,7 +3585,8 @@ fn promote_candidate_to_running(
             let tx_id = commit_meta
                 .tx_id
                 .clone()
-                .or_else(|| cand_prov.and_then(|p| p.tx_id.clone()));
+                .or_else(|| cand_prov.and_then(|p| p.tx_id.clone()))
+                .or_else(|| Some(format!("tx-seq-{next_commit_seq}")));
             let traceparent = commit_meta
                 .traceparent
                 .clone()
@@ -2729,6 +3626,8 @@ fn promote_candidate_to_running(
     snap.persisted.running_cu_objects = snap.candidate_cu_objects.clone();
     snap.persisted.generic_modules = snap.candidate_generic_modules.clone();
     snap.candidate_dirty.clear();
+    snap.candidate_if_match.clear();
+    snap.candidate_priority.clear();
     let changed_targets: Vec<String> = changed_leaves.into_iter().map(|(_, p)| p).collect();
     (
         changed_targets,
@@ -2736,6 +3635,7 @@ fn promote_candidate_to_running(
             tx_id: resolved_tx,
             traceparent: resolved_tp,
             writer_origin: resolved_origin,
+            ..Default::default()
         },
     )
 }
@@ -3547,6 +4447,7 @@ mod tests {
                 tx_id: Some("tx-cu-init".into()),
                 traceparent: Some("00-33333333333333333333333333333333-4444444444444444-01".into()),
                 writer_origin: WriterOrigin::O1Client,
+                ..Default::default()
             },
         )
         .await
@@ -3578,6 +4479,7 @@ mod tests {
                 tx_id: Some("tx-son-9".into()),
                 traceparent: None,
                 writer_origin: WriterOrigin::RanController,
+                ..Default::default()
             },
         )
         .await
@@ -3763,6 +4665,7 @@ mod tests {
                 tx_id: Some("tx-smo-cell1".into()),
                 traceparent: None,
                 writer_origin: WriterOrigin::O1Client,
+                ..Default::default()
             },
         )
         .await
@@ -3791,6 +4694,7 @@ mod tests {
                 tx_id: Some("tx-ops2-cell2".into()),
                 traceparent: None,
                 writer_origin: WriterOrigin::O1Client,
+                ..Default::default()
             },
         )
         .await
@@ -3821,5 +4725,418 @@ mod tests {
         assert!(cell1_events[0]
             .to_notification_xml()
             .contains(&format!("<username>smo</username><session-id>{sid_smo}</session-id>")));
+    }
+
+    #[tokio::test]
+    async fn if_match_matching_succeeds_and_advances_tx_id() {
+        let dir = tempdir().unwrap();
+        let state_file = dir.path().join("if_match_ok.json");
+        let eng = DatastoreEngine::open(&state_file, false).unwrap();
+        let sid = eng.allocate_session_id().await.unwrap();
+
+        // 1. Seed initial tx_id = "tx-1"
+        eng.edit_config_with_meta(
+            "running",
+            "cell-1",
+            "UNLOCKED",
+            "rapp-mro",
+            sid,
+            None,
+            WriteMeta {
+                tx_id: Some("tx-1".into()),
+                writer_origin: WriterOrigin::SmoRapp,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // 2. Direct running edit with matching if-match="tx-1" succeeds and advances tx_id to "tx-2"
+        eng.edit_config_with_meta(
+            "running",
+            "cell-1",
+            "SHUTTINGDOWN",
+            "rapp-energy",
+            sid,
+            None,
+            WriteMeta {
+                tx_id: Some("tx-2".into()),
+                if_match: Some("tx-1".into()),
+                writer_origin: WriterOrigin::SmoRapp,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let prov1 = eng.get_config_xml_with_provenance("running", true).await.unwrap();
+        assert!(prov1.contains("o1p:tx-id=\"tx-2\""));
+        assert!(prov1.contains("<administrativeState"));
+        assert!(prov1.contains("SHUTTINGDOWN"));
+
+        // 3. Candidate + commit with matching if-match="tx-2" and no explicit tx_id auto-advances tx_id
+        eng.edit_config_with_meta(
+            "candidate",
+            "cell-1",
+            "LOCKED",
+            "rapp-energy",
+            sid,
+            None,
+            WriteMeta {
+                if_match: Some("tx-2".into()),
+                writer_origin: WriterOrigin::SmoRapp,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        eng.commit_with_meta(
+            false,
+            300,
+            None,
+            None,
+            "rapp-energy",
+            sid,
+            None,
+            WriteMeta {
+                if_match: Some("tx-2".into()),
+                writer_origin: WriterOrigin::SmoRapp,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let prov2 = eng.get_config_xml_with_provenance("running", true).await.unwrap();
+        assert!(!prov2.contains("o1p:tx-id=\"tx-2\""));
+        assert!(prov2.contains("o1p:tx-id=\"tx-seq-"));
+        assert!(prov2.contains("LOCKED"));
+    }
+
+    #[tokio::test]
+    async fn if_match_stale_race_rejects_txid_mismatch_and_leaves_datastore_untouched() {
+        let dir = tempdir().unwrap();
+        let state_file = dir.path().join("if_match_race.json");
+        let eng = DatastoreEngine::open(&state_file, false).unwrap();
+        let sid_mro = eng.allocate_session_id().await.unwrap();
+        let sid_energy = eng.allocate_session_id().await.unwrap();
+        let (_, mut live_rx) = eng.replay_and_subscribe(None).await;
+
+        // Baseline commit by bootstrap: cell-1 = LOCKED, tx-id = "tx-base"
+        eng.edit_config_with_meta(
+            "running",
+            "cell-1",
+            "LOCKED",
+            "bootstrap",
+            sid_mro,
+            None,
+            WriteMeta {
+                tx_id: Some("tx-base".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let seq_after_base = eng.latest_notification_seq().await;
+        while live_rx.try_recv().is_ok() {}
+
+        // rapp-energy stages candidate with stale precondition if-match="tx-base"
+        eng.edit_config_with_meta(
+            "candidate",
+            "cell-1",
+            "SHUTTINGDOWN",
+            "rapp-energy",
+            sid_energy,
+            None,
+            WriteMeta {
+                tx_id: Some("tx-energy-1".into()),
+                if_match: Some("tx-base".into()),
+                writer_origin: WriterOrigin::SmoRapp,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // Competing writer rapp-mro commits directly to running first, advancing tx_id to "tx-mro-1"
+        eng.edit_config_with_meta(
+            "running",
+            "cell-1",
+            "UNLOCKED",
+            "rapp-mro",
+            sid_mro,
+            None,
+            WriteMeta {
+                tx_id: Some("tx-mro-1".into()),
+                if_match: Some("tx-base".into()),
+                writer_origin: WriterOrigin::SmoRapp,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let _mro_notif = live_rx.try_recv().expect("rapp-mro commit should notify");
+        let seq_after_mro = eng.latest_notification_seq().await;
+        assert!(seq_after_mro > seq_after_base);
+
+        // rapp-energy's commit MUST reject with txid-mismatch and zero state mutation / zero notification
+        let commit_err = eng
+            .commit_with_meta(
+                false,
+                300,
+                None,
+                None,
+                "rapp-energy",
+                sid_energy,
+                None,
+                WriteMeta::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(commit_err.error_type, "application");
+        assert_eq!(commit_err.error_tag, "operation-failed");
+        assert_eq!(commit_err.error_app_tag, Some("txid-mismatch"));
+        assert!(commit_err.message.contains("tx-base"));
+        assert!(commit_err.message.contains("tx-mro-1"));
+        assert!(live_rx.try_recv().is_err());
+        assert_eq!(eng.latest_notification_seq().await, seq_after_mro);
+
+        // Direct running edit with stale if-match also rejects atomically (including multi-leaf edit)
+        let mut multi_edit = ObjectEdit::new(ManagedFunctionKind::NRCellDU, "cell-1");
+        multi_edit.administrative_state = Some("LOCKED".into());
+        multi_edit.rrm_policy_id = Some("rrm-stale".into());
+        multi_edit
+            .leaf_if_match
+            .insert("administrativeState".into(), "tx-base".into());
+        let direct_err = eng
+            .edit_objects_with_meta(
+                "running",
+                &[multi_edit],
+                "rapp-energy",
+                sid_energy,
+                None,
+                WriteMeta {
+                    tx_id: Some("tx-energy-2".into()),
+                    writer_origin: WriterOrigin::SmoRapp,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(direct_err.error_app_tag, Some("txid-mismatch"));
+        assert!(live_rx.try_recv().is_err());
+        assert_eq!(eng.latest_notification_seq().await, seq_after_mro);
+
+        // Running datastore still holds rapp-mro's UNLOCKED + tx-mro-1, without rrm-stale
+        let running_prov = eng.get_config_xml_with_provenance("running", true).await.unwrap();
+        assert!(running_prov.contains("UNLOCKED"));
+        assert!(running_prov.contains("o1p:owner=\"rapp-mro\""));
+        assert!(running_prov.contains("o1p:tx-id=\"tx-mro-1\""));
+        assert!(!running_prov.contains("rrm-stale"));
+    }
+
+    #[tokio::test]
+    async fn priority_lease_blocks_lower_allows_override_and_expires_or_releases() {
+        // 1. Deterministic LeaseTable unit check with Duration / epoch ms
+        let mut table = LeaseTable::default();
+        let t0 = 1_700_000_000_000i64;
+        table
+            .acquire_lease(
+                "/demo-nrcelldu:managed-element/NRCellDU[id='cell-1']",
+                "sat-obc",
+                WriterOrigin::SatObcAutonomy,
+                80,
+                std::time::Duration::from_secs(30),
+                t0,
+            )
+            .unwrap();
+        let leaf_path = "/demo-nrcelldu:managed-element/NRCellDU[id='cell-1']/attributes/administrativeState";
+        // Lower-priority different origin blocked before expiry
+        let err = table
+            .check_lease_conflict(
+                leaf_path,
+                Some(ManagedFunctionKind::NRCellDU),
+                Some("cell-1"),
+                "rapp-energy",
+                WriterOrigin::SmoRapp,
+                40,
+                t0 + 10_000,
+            )
+            .unwrap_err();
+        assert_eq!(err.error_app_tag, Some("lease-priority-conflict"));
+        // Same holder allowed even at priority 0
+        table
+            .check_lease_conflict(
+                leaf_path,
+                Some(ManagedFunctionKind::NRCellDU),
+                Some("cell-1"),
+                "sat-obc",
+                WriterOrigin::SatObcAutonomy,
+                0,
+                t0 + 10_000,
+            )
+            .unwrap();
+        // Equal or higher priority allowed
+        table
+            .check_lease_conflict(
+                leaf_path,
+                Some(ManagedFunctionKind::NRCellDU),
+                Some("cell-1"),
+                "e2-xapp",
+                WriterOrigin::E2Xapp,
+                80,
+                t0 + 10_000,
+            )
+            .unwrap();
+        // After deterministic TTL expiry (t0 + 30s), lower priority succeeds
+        table
+            .check_lease_conflict(
+                leaf_path,
+                Some(ManagedFunctionKind::NRCellDU),
+                Some("cell-1"),
+                "rapp-energy",
+                WriterOrigin::SmoRapp,
+                1,
+                t0 + 30_000,
+            )
+            .unwrap();
+
+        // 2. DatastoreEngine end-to-end lease conflict, override, release, and expiry
+        let dir = tempdir().unwrap();
+        let eng = DatastoreEngine::open(dir.path().join("lease_state.json"), false).unwrap();
+        let sid1 = eng.allocate_session_id().await.unwrap();
+        let sid2 = eng.allocate_session_id().await.unwrap();
+        let (_, mut live_rx) = eng.replay_and_subscribe(None).await;
+
+        eng.acquire_lease(
+            "cell-1",
+            "sat-obc",
+            WriterOrigin::SatObcAutonomy,
+            90,
+            std::time::Duration::from_secs(120),
+        )
+        .await
+        .unwrap();
+        assert_eq!(eng.active_leases().await.len(), 1);
+        assert!(live_rx.try_recv().is_err());
+
+        // Lower-priority rApp blocked on both running and candidate edits
+        let block_run = eng
+            .edit_config_with_meta(
+                "running",
+                "cell-1",
+                "UNLOCKED",
+                "rapp-energy",
+                sid1,
+                None,
+                WriteMeta {
+                    writer_origin: WriterOrigin::SmoRapp,
+                    priority: Some(25),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(block_run.error_app_tag, Some("lease-priority-conflict"));
+        assert!(live_rx.try_recv().is_err());
+        assert!(eng.get_config_xml("running").await.unwrap().contains("LOCKED"));
+
+        let block_cand = eng
+            .edit_config_with_meta(
+                "candidate",
+                "cell-1",
+                "UNLOCKED",
+                "rapp-energy",
+                sid1,
+                None,
+                WriteMeta {
+                    writer_origin: WriterOrigin::SmoRapp,
+                    priority: Some(25),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(block_cand.error_app_tag, Some("lease-priority-conflict"));
+
+        // Higher-priority override succeeds (priority 95 >= 90)
+        eng.edit_config_with_meta(
+            "running",
+            "cell-1",
+            "UNLOCKED",
+            "platform-ops",
+            sid2,
+            None,
+            WriteMeta {
+                tx_id: Some("tx-override".into()),
+                writer_origin: WriterOrigin::PlatformController,
+                priority: Some(95),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(eng.get_config_xml("running").await.unwrap().contains("UNLOCKED"));
+
+        // Lower-priority cannot release someone else's lease, owner CAN release
+        let rel_err = eng
+            .release_lease("cell-1", "rapp-energy", WriterOrigin::SmoRapp, 10)
+            .await
+            .unwrap_err();
+        assert_eq!(rel_err.error_app_tag, Some("lease-priority-conflict"));
+        assert!(eng
+            .release_lease("cell-1", "sat-obc", WriterOrigin::SatObcAutonomy, 0)
+            .await
+            .unwrap());
+        assert!(eng.active_leases().await.is_empty());
+
+        // After release, lower-priority rApp succeeds
+        eng.edit_config_with_meta(
+            "running",
+            "cell-1",
+            "SHUTTINGDOWN",
+            "rapp-energy",
+            sid1,
+            None,
+            WriteMeta {
+                writer_origin: WriterOrigin::SmoRapp,
+                priority: Some(25),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(eng
+            .get_config_xml("running")
+            .await
+            .unwrap()
+            .contains("SHUTTINGDOWN"));
+
+        // Expired lease (acquired in the past) also allows lower-priority writes
+        let past_ms = Utc::now().timestamp_millis() - 5_000;
+        eng.acquire_lease_at(
+            "cell-1",
+            "sat-obc",
+            WriterOrigin::SatObcAutonomy,
+            100,
+            std::time::Duration::from_secs(1),
+            past_ms,
+        )
+        .await
+        .unwrap();
+        eng.edit_config_with_meta(
+            "running",
+            "cell-1",
+            "LOCKED",
+            "rapp-energy",
+            sid1,
+            None,
+            WriteMeta {
+                writer_origin: WriterOrigin::SmoRapp,
+                priority: Some(5),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(eng.get_config_xml("running").await.unwrap().contains("LOCKED"));
     }
 }

@@ -419,6 +419,7 @@ async fn seed_archetype_baseline(
                 tx_id: Some(format!("boot-{idx}")),
                 traceparent: None,
                 writer_origin: WriterOrigin::O1Client,
+                ..Default::default()
             },
         )
         .await

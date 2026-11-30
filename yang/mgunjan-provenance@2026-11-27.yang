@@ -21,4 +21,25 @@ module mgunjan-provenance {
       type string;
     }
   }
+
+  container leases {
+    list lease {
+      key "target";
+      leaf target {
+        type string;
+      }
+      leaf owner-principal {
+        type string;
+      }
+      leaf owner-origin {
+        type string;
+      }
+      leaf priority {
+        type uint8;
+      }
+      leaf ttl-secs {
+        type uint64;
+      }
+    }
+  }
 }

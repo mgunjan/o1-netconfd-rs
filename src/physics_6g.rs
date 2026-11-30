@@ -461,6 +461,7 @@ pub async fn advance_leo_orbital_step(
                     tx_id: Some(format!("obc-eclipse-{step_tag}")),
                     traceparent: None,
                     writer_origin: WriterOrigin::SatObcAutonomy,
+                    ..Default::default()
                 },
             )
             .await?;
