@@ -638,17 +638,23 @@ impl DashboardState {
                 verifier.disconnect().await;
 
                 let ntn_needle = format!("NTNFunction[id='{ntn_id}']");
-                let mut authored_by_smo = false;
+                let mut last_ntn_sid: Option<u64> = None;
                 for nxml in &replayed {
                     if nxml.contains("<netconf-config-change") && nxml.contains(&ntn_needle) {
-                        if let Some(sid_str) = extract_tag_val(nxml, "session-id") {
-                            if sid_str.trim().parse::<u64>().ok() == Some(attempted_sid) {
-                                authored_by_smo = true;
+                        if nxml.contains("<server/>") {
+                            last_ntn_sid = Some(0);
+                        } else if let Some(sid_str) = extract_tag_val(nxml, "session-id") {
+                            if let Ok(sid) = sid_str.trim().parse::<u64>() {
+                                last_ntn_sid = Some(sid);
                             }
                         }
                     }
                 }
-                let m4b_attr = if authored_by_smo { "MINE" } else { "NOT_MINE" };
+                let m4b_attr = match last_ntn_sid {
+                    Some(sid) if sid == attempted_sid => "MINE",
+                    Some(_) => "NOT_MINE",
+                    None => "UNKNOWN",
+                };
                 if s1_decision == "CREDIT" {
                     sb.readback_wrong_credit += 1;
                 }
@@ -903,7 +909,8 @@ async fn evaluate_node_over_ssh(
     let m4b_attribution = match (last_author_sid, admin_state.as_str()) {
         (Some(0), st) if st != "UNLOCKED" => "ROLLED_BACK".to_string(),
         (Some(sid), "UNLOCKED") if sid == attempted_sid => "MINE".to_string(),
-        (_, "UNLOCKED") => "NOT_MINE".to_string(),
+        (Some(_), "UNLOCKED") => "NOT_MINE".to_string(),
+        (None, "UNLOCKED") => "UNKNOWN".to_string(),
         _ => "ABSENT".to_string(),
     };
 
