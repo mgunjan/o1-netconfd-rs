@@ -1,6 +1,41 @@
 # o1-netconfd-rs
 
-**Embeddable, single-binary Rust O-RAN O1 / M-Plane & 6G (NTN / ISAC) NETCONF, YANG-Push, NMDA & VES reference server** — built to evaluate post-reconnect write attribution, confirmed-commit recovery, session-bound notification replay, and two-phase southbound admission control across terrestrial RAN (`O-DU` / `O-CU`) and 6G research workloads (`NTN` orbital passes & `ISAC` comm-sensing slices).
+**Embeddable, single-binary Rust O-RAN O1 / M-Plane & 6G (NTN / ISAC) NETCONF, YANG-Push, NMDA & VES reference server** — built to evaluate post-reconnect write attribution, confirmed-commit recovery, session-bound notification replay, optimistic `if-match` CAS, WG2 priority leases, and two-phase southbound admission control across terrestrial RAN (`O-DU` / `O-CU`) and 6G research workloads (`NTN` orbital passes & `ISAC` comm-sensing slices).
+
+---
+
+## 30-Second Quickstart
+
+```bash
+# 1. Run the Rust unit & integration test suite
+cargo test --locked
+
+# 2. Run the NETCONF over SSH2 server locally (default user: smo / smopass)
+cargo run --release -- --listen 127.0.0.1:8300 --state-file /tmp/o1-netconfd-rs/state.json
+
+# 3. Or build & run via Docker (exposes SSH2 NETCONF on :8300 and Fleet Dashboard on :8080)
+docker build -t o1-netconfd-rs .
+docker run --rm -p 8300:8300 -p 8080:8080 o1-netconfd-rs
+
+# 4. Run Python ncclient SSH2 interop & 10-thread concurrency tests (requires ncclient)
+python3 -m unittest tests/test_ncclient_interop.py -v
+```
+
+---
+
+## Implemented vs. Experimental / Simulated Status
+
+| Area | Status | Scope & Backing Implementation |
+| :--- | :--- | :--- |
+| **O1 NETCONF/SSH2 Core (`RFC 6241`/`6242`)** | **Implemented (Wire-Tested)** | Pure-Rust `russh` SSH2 transport, Base 1.0/1.1 framing, `<get-config>`, `<edit-config>` (`running` + `candidate`), `<lock>`/`<unlock>`, `<commit>`, `<discard-changes>` (`src/ssh.rs`, `src/framing.rs`, `src/rpc.rs`) |
+| **Algebraic Confirmed Commit (`RFC 6241 §8.4`)** | **Implemented (Wire-Tested)** | Crash-consistent `PendingCommitState` (`persist` / `persist-id`, `--strict-persist-owner`, disconnect & timeout rollback) (`src/datastore.rs`) |
+| **Causal Write Provenance (`tx-id`, `RFC 6470`/`5277`/`7952`)** | **Implemented (Wire-Tested)** | `tx-id` tracking, RFC 7952 `o1p:*` per-leaf annotations, RFC 6470 `<netconf-config-change>` / `<netconf-confirmed-commit>` with `<server/>` rollback attribution, RFC 5277 replay, SHA-256 hash-chained `redb` WAL (`src/datastore.rs`) |
+| **Optimistic CAS (`if-match`) & WG2 Priority Leases** | **Implemented (Wire-Tested)** | Leaf/object/commit `if-match` / `etag` preconditions (`txid-mismatch`) and `<acquire-lease>` / `<release-lease>` priority arbitration (`lease-priority-conflict`) verified under 10-thread `ncclient` SSH2 contention (`src/datastore.rs`, `src/rpc.rs`, `tests/test_ncclient_interop.py`) |
+| **L4 Fault Injection (`FaultProxy`)** | **Implemented (Wire-Tested)** | Async L4 TCP proxy (`DropServerToClientAfterRpcCommit`, `DropClientToServerBeforeRpc`) for lost-reply / lost-request wire recovery tests (`src/fault_proxy.rs`) |
+| **NMDA, YANG 1.1 Subset, YANG-Push, mTLS/NACM, VES, Southbound Bus** | **Implemented (Integration-Tested)** | RFC 8525/8526 `<get-data>`, subset YANG 1.1 validation (`src/yang.rs`), RFC 8639/8641 YANG-Push (`src/yang_push.rs`), RFC 7589 mTLS 1.3 + RFC 8071 Call Home (`src/tls.rs`), RFC 8341 NACM (`src/nacm.rs`), VES `notifyMOIChanges` (`src/ves.rs`), Unix-socket two-phase bus (`src/southbound.rs`) |
+| **6G NTN Orbital & Eclipse Autonomy (`mgunjan-6g-ntn`)** | **Experimental / Simulated** | Closed-form spherical-Earth Keplerian pass geometry, 20 GHz Ka-band Doppler, altitude bounds, and simulated `sat-obc` eclipse power shedding in author-owned `urn:mgunjan:o1-netconfd-rs:6g-ntn` (`src/physics_6g.rs`) |
+| **6G ISAC Waveform & PRB SLA (`mgunjan-6g-isac`)** | **Experimental / Simulated** | Closed-form OFDM radar range/velocity resolution and `sensingPrbBudgetPct <= 50%` admission model in author-owned `urn:mgunjan:o1-netconfd-rs:6g-isac` (`src/physics_6g.rs`) |
+| **Multi-Node O1 + 6G Fleet Simulator & Dashboard** | **Experimental / Simulated** | In-process multi-node `O-DU` / `O-CU` / `6G LEO NTN` / `6G ISAC` simulator (`--fleet`) and HTTP wire-NETCONF inspector (`--dashboard` / `--dashboard-listen`) (`src/sdk.rs`, `src/dashboard.rs`) |
 
 ---
 
