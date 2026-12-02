@@ -88,7 +88,7 @@ struct Cli {
     fleet_manifest: Option<PathBuf>,
 
     /// Optional HTTP Wire-NETCONF Fleet Inspector address for `--fleet` (e.g. 127.0.0.1:8090) (#20)
-    #[arg(long)]
+    #[arg(long, visible_alias = "dashboard-listen")]
     dashboard: Option<String>,
 }
 
