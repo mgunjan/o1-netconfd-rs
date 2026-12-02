@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex};
 
@@ -772,6 +772,67 @@ struct InnerState {
     operational_overrides: BTreeMap<String, crate::southbound::OperationalStateEntry>,
 }
 
+#[derive(Debug, Default)]
+struct DatastoreMetrics {
+    commits_total: AtomicU64,
+    txid_mismatch_total: AtomicU64,
+    lease_conflicts_total: AtomicU64,
+    replay_requests_total: AtomicU64,
+}
+
+/// Point-in-time snapshot of datastore Prometheus telemetry counters and gauges.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DatastoreMetricsSnapshot {
+    pub commits_total: u64,
+    pub txid_mismatch_total: u64,
+    pub lease_conflicts_total: u64,
+    pub replay_requests_total: u64,
+    pub active_leases: u64,
+    pub notifications_total: u64,
+}
+
+impl DatastoreMetricsSnapshot {
+    /// Accumulate another datastore's snapshot into this aggregate snapshot.
+    pub fn add_assign(&mut self, other: &Self) {
+        self.commits_total += other.commits_total;
+        self.txid_mismatch_total += other.txid_mismatch_total;
+        self.lease_conflicts_total += other.lease_conflicts_total;
+        self.replay_requests_total += other.replay_requests_total;
+        self.active_leases += other.active_leases;
+        self.notifications_total += other.notifications_total;
+    }
+}
+
+/// Render a [`DatastoreMetricsSnapshot`] in Prometheus text exposition format (`0.0.4`).
+pub fn format_prometheus_metrics(m: &DatastoreMetricsSnapshot) -> String {
+    format!(
+        "# HELP o1_commits_total Total number of committed datastore transactions.\n\
+         # TYPE o1_commits_total counter\n\
+         o1_commits_total {}\n\
+         # HELP o1_txid_mismatch_total Total number of NETCONF operations rejected with txid-mismatch.\n\
+         # TYPE o1_txid_mismatch_total counter\n\
+         o1_txid_mismatch_total {}\n\
+         # HELP o1_lease_conflicts_total Total number of NETCONF operations rejected with lease-priority-conflict.\n\
+         # TYPE o1_lease_conflicts_total counter\n\
+         o1_lease_conflicts_total {}\n\
+         # HELP o1_replay_requests_total Total number of NETCONF create-subscription replay requests.\n\
+         # TYPE o1_replay_requests_total counter\n\
+         o1_replay_requests_total {}\n\
+         # HELP o1_active_leases Current number of active non-expired subtree leases.\n\
+         # TYPE o1_active_leases gauge\n\
+         o1_active_leases {}\n\
+         # HELP o1_notifications_total Total number of stored RFC 6470 notifications.\n\
+         # TYPE o1_notifications_total counter\n\
+         o1_notifications_total {}\n",
+        m.commits_total,
+        m.txid_mismatch_total,
+        m.lease_conflicts_total,
+        m.replay_requests_total,
+        m.active_leases,
+        m.notifications_total,
+    )
+}
+
 #[derive(Clone)]
 pub struct DatastoreEngine {
     state_path: PathBuf,
@@ -781,6 +842,7 @@ pub struct DatastoreEngine {
     notif_tx: broadcast::Sender<NotificationRecord>,
     startup_events: Arc<Vec<NotificationRecord>>,
     fail_next_persist: Arc<AtomicU8>,
+    metrics: Arc<DatastoreMetrics>,
     yang: Arc<std::sync::RwLock<crate::yang::YangRegistry>>,
     nacm: Arc<crate::nacm::NacmEngine>,
     southbound: Arc<tokio::sync::RwLock<Arc<dyn crate::southbound::SouthboundSubscriber>>>,
@@ -972,6 +1034,7 @@ impl DatastoreEngine {
             notif_tx,
             startup_events,
             fail_next_persist: Arc::new(AtomicU8::new(FailPersistMode::None as u8)),
+            metrics: Arc::new(DatastoreMetrics::default()),
             yang: Arc::new(std::sync::RwLock::new(
                 crate::yang::YangRegistry::default_embedded(),
             )),
@@ -982,6 +1045,50 @@ impl DatastoreEngine {
         };
 
         Ok(engine)
+    }
+
+    fn track_err<T>(&self, res: Result<T, NetconfError>) -> Result<T, NetconfError> {
+        if let Err(ref e) = res {
+            match e.error_app_tag {
+                Some("txid-mismatch") => {
+                    self.metrics
+                        .txid_mismatch_total
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                Some("lease-priority-conflict") => {
+                    self.metrics
+                        .lease_conflicts_total
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+        }
+        res
+    }
+
+    /// Return a point-in-time snapshot of Prometheus telemetry counters and gauges.
+    pub async fn metrics_snapshot(&self) -> DatastoreMetricsSnapshot {
+        let guard = self.inner.lock().await;
+        let now_ms = Utc::now().timestamp_millis();
+        DatastoreMetricsSnapshot {
+            commits_total: self.metrics.commits_total.load(Ordering::Relaxed),
+            txid_mismatch_total: self.metrics.txid_mismatch_total.load(Ordering::Relaxed),
+            lease_conflicts_total: self.metrics.lease_conflicts_total.load(Ordering::Relaxed),
+            replay_requests_total: self.metrics.replay_requests_total.load(Ordering::Relaxed),
+            active_leases: guard
+                .snapshot
+                .persisted
+                .leases
+                .active_leases_at(now_ms)
+                .len() as u64,
+            notifications_total: guard.snapshot.persisted.notifications.len() as u64,
+        }
+    }
+
+    /// Render Prometheus exposition metrics (`0.0.4`) for this datastore engine.
+    pub async fn render_prometheus_metrics(&self) -> String {
+        let snap = self.metrics_snapshot().await;
+        format_prometheus_metrics(&snap)
     }
 
     pub fn nacm(&self) -> &crate::nacm::NacmEngine {
@@ -1038,20 +1145,24 @@ impl DatastoreEngine {
         ttl: std::time::Duration,
         now_ms: i64,
     ) -> Result<SubtreeLease, NetconfError> {
-        let mut guard = self.inner.lock().await;
-        let prev_len = guard.snapshot.persisted.notifications.len();
-        let mut staged = guard.snapshot.clone();
-        let lease = staged.persisted.leases.acquire_lease(
-            target,
-            owner_principal,
-            owner_origin,
-            priority,
-            ttl,
-            now_ms,
-        )?;
-        self.commit_staged(&mut guard, staged, prev_len)
-            .map_err(|e| NetconfError::operation_failed(e.to_string()))?;
-        Ok(lease)
+        let res = async {
+            let mut guard = self.inner.lock().await;
+            let prev_len = guard.snapshot.persisted.notifications.len();
+            let mut staged = guard.snapshot.clone();
+            let lease = staged.persisted.leases.acquire_lease(
+                target,
+                owner_principal,
+                owner_origin,
+                priority,
+                ttl,
+                now_ms,
+            )?;
+            self.commit_staged(&mut guard, staged, prev_len)
+                .map_err(|e| NetconfError::operation_failed(e.to_string()))?;
+            Ok(lease)
+        }
+        .await;
+        self.track_err(res)
     }
 
     /// Release an existing priority lease on `target` using the current wall-clock time.
@@ -1081,21 +1192,25 @@ impl DatastoreEngine {
         writer_priority: u8,
         now_ms: i64,
     ) -> Result<bool, NetconfError> {
-        let mut guard = self.inner.lock().await;
-        let prev_len = guard.snapshot.persisted.notifications.len();
-        let mut staged = guard.snapshot.clone();
-        let removed = staged.persisted.leases.release_lease(
-            target,
-            writer_principal,
-            writer_origin,
-            writer_priority,
-            now_ms,
-        )?;
-        if removed {
-            self.commit_staged(&mut guard, staged, prev_len)
-                .map_err(|e| NetconfError::operation_failed(e.to_string()))?;
+        let res = async {
+            let mut guard = self.inner.lock().await;
+            let prev_len = guard.snapshot.persisted.notifications.len();
+            let mut staged = guard.snapshot.clone();
+            let removed = staged.persisted.leases.release_lease(
+                target,
+                writer_principal,
+                writer_origin,
+                writer_priority,
+                now_ms,
+            )?;
+            if removed {
+                self.commit_staged(&mut guard, staged, prev_len)
+                    .map_err(|e| NetconfError::operation_failed(e.to_string()))?;
+            }
+            Ok(removed)
         }
-        Ok(removed)
+        .await;
+        self.track_err(res)
     }
 
     /// Check whether an incoming write to `target_path` conflicts with any active higher-priority lease.
@@ -1108,7 +1223,7 @@ impl DatastoreEngine {
     ) -> Result<(), NetconfError> {
         let guard = self.inner.lock().await;
         let (kind, id) = extract_kind_and_id_from_target(target_path);
-        guard.snapshot.persisted.leases.check_lease_conflict(
+        let res = guard.snapshot.persisted.leases.check_lease_conflict(
             target_path,
             kind,
             id.as_deref(),
@@ -1116,7 +1231,8 @@ impl DatastoreEngine {
             writer_origin,
             writer_priority,
             Utc::now().timestamp_millis(),
-        )
+        );
+        self.track_err(res)
     }
 
     /// Return all non-expired active subtree leases.
@@ -1132,6 +1248,23 @@ impl DatastoreEngine {
     /// Persist a generic YANG-validated XML subtree (`o-ran-sync` or any custom loaded `.yang` module)
     /// into `candidate` or `running` with full `redb` ACID durability and causal provenance!
     pub async fn edit_generic_xml_with_identity(
+        &self,
+        target: &str,
+        raw_config_xml: &str,
+        identity: &crate::nacm::ClientIdentity,
+        session_id: u64,
+        meta: WriteMeta,
+    ) -> Result<(), NetconfError> {
+        let res = self
+            .edit_generic_xml_with_identity_inner(target, raw_config_xml, identity, session_id, meta)
+            .await;
+        if res.is_ok() && target == "running" {
+            self.metrics.commits_total.fetch_add(1, Ordering::Relaxed);
+        }
+        self.track_err(res)
+    }
+
+    async fn edit_generic_xml_with_identity_inner(
         &self,
         target: &str,
         raw_config_xml: &str,
@@ -1852,6 +1985,23 @@ impl DatastoreEngine {
         session_id: u64,
         meta: WriteMeta,
     ) -> Result<(), NetconfError> {
+        let res = self
+            .edit_objects_with_identity_inner(target, edits, identity, session_id, meta)
+            .await;
+        if res.is_ok() && target == "running" {
+            self.metrics.commits_total.fetch_add(1, Ordering::Relaxed);
+        }
+        self.track_err(res)
+    }
+
+    async fn edit_objects_with_identity_inner(
+        &self,
+        target: &str,
+        edits: &[ObjectEdit],
+        identity: &crate::nacm::ClientIdentity,
+        session_id: u64,
+        meta: WriteMeta,
+    ) -> Result<(), NetconfError> {
         if edits.is_empty() {
             return Err(NetconfError::invalid_value("Missing managed object edits in edit-config"));
         }
@@ -2075,6 +2225,36 @@ impl DatastoreEngine {
 
     #[allow(clippy::too_many_arguments)]
     pub async fn commit_with_meta(
+        &self,
+        confirmed: bool,
+        timeout_secs: u64,
+        persist: Option<String>,
+        persist_id: Option<String>,
+        username: &str,
+        session_id: u64,
+        source_host: Option<String>,
+        meta: WriteMeta,
+    ) -> Result<(), NetconfError> {
+        let res = self
+            .commit_with_meta_inner(
+                confirmed,
+                timeout_secs,
+                persist,
+                persist_id,
+                username,
+                session_id,
+                source_host,
+                meta,
+            )
+            .await;
+        if res.is_ok() {
+            self.metrics.commits_total.fetch_add(1, Ordering::Relaxed);
+        }
+        self.track_err(res)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_with_meta_inner(
         &self,
         confirmed: bool,
         timeout_secs: u64,
@@ -2475,6 +2655,11 @@ impl DatastoreEngine {
         &self,
         start_time: Option<DateTime<Utc>>,
     ) -> (Vec<NotificationRecord>, u64, broadcast::Receiver<NotificationRecord>) {
+        if start_time.is_some() {
+            self.metrics
+                .replay_requests_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
         let guard = self.inner.lock().await;
         let rx = self.notif_tx.subscribe();
         let replayed: Vec<NotificationRecord> = guard

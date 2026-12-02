@@ -10,7 +10,10 @@
 //! No datastore shortcuts or hardcoded verdict strings are used, and resident memory (`RSS`) is
 //! read strictly from the host OS (`/proc/self/statm` or `ps -o rss=`), returning `None` if unavailable.
 
-use crate::datastore::{ChangedBy, DatastoreEngine, NotificationPayload, NTN_6G_NS};
+use crate::datastore::{
+    format_prometheus_metrics, ChangedBy, DatastoreEngine, DatastoreMetricsSnapshot,
+    NotificationPayload, NTN_6G_NS,
+};
 use crate::framing::{encode_frame, try_decode_frame, FramingMode};
 use crate::physics_6g::{advance_leo_orbital_step, Physics6gSubscriber};
 use crate::rpc::NETCONF_BASE_NS;
@@ -264,6 +267,16 @@ impl DashboardState {
             head_hash: chain.head_hash,
             nmda_operational_xml: nmda,
         })
+    }
+
+    /// Render aggregated Prometheus exposition metrics across all managed datastore engines.
+    pub async fn render_prometheus_metrics(&self) -> String {
+        let mut total = DatastoreMetricsSnapshot::default();
+        for eng in &self.engines {
+            let snap = eng.metrics_snapshot().await;
+            total.add_assign(&snap);
+        }
+        format_prometheus_metrics(&total)
     }
 
     /// Scenario 1: Execute paired H1 (SMO wire commit succeeded, reply dropped) vs H2 (SMO dropped
@@ -1118,6 +1131,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<DashboardState>) -> 
     let mut parts = first_line.split_whitespace();
     let method = parts.next().unwrap_or("GET");
     let path = parts.next().unwrap_or("/");
+    let path = path.split('?').next().unwrap_or(path);
 
     match (method, path) {
         ("GET", "/") | ("GET", "/index.html") => {
@@ -1126,6 +1140,16 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<DashboardState>) -> 
                 "200 OK",
                 "text/html; charset=utf-8",
                 DASHBOARD_HTML.as_bytes(),
+            )
+            .await
+        }
+        ("GET", "/metrics") => {
+            let body = state.render_prometheus_metrics().await;
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "text/plain; version=0.0.4; charset=utf-8",
+                body.as_bytes(),
             )
             .await
         }
@@ -1395,3 +1419,334 @@ refresh();
 </body>
 </html>
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::datastore::{WriteMeta, WriterOrigin};
+    use crate::rpc::handle_rpc;
+    use tempfile::tempdir;
+
+    fn parse_prometheus_exposition(body: &str) -> HashMap<String, (&'static str, u64)> {
+        let expected_types: HashMap<&str, &str> = [
+            ("o1_commits_total", "counter"),
+            ("o1_txid_mismatch_total", "counter"),
+            ("o1_lease_conflicts_total", "counter"),
+            ("o1_replay_requests_total", "counter"),
+            ("o1_active_leases", "gauge"),
+            ("o1_notifications_total", "counter"),
+        ]
+        .into_iter()
+        .collect();
+
+        let mut saw_help: HashMap<String, bool> = HashMap::new();
+        let mut saw_type: HashMap<String, &'static str> = HashMap::new();
+        let mut values: HashMap<String, u64> = HashMap::new();
+
+        for line in body.lines() {
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("# HELP ") {
+                let (name, desc) = rest
+                    .split_once(' ')
+                    .expect("HELP line must have '<metric> <description>'");
+                assert!(!desc.trim().is_empty(), "HELP description must be non-empty");
+                saw_help.insert(name.to_string(), true);
+            } else if let Some(rest) = line.strip_prefix("# TYPE ") {
+                let (name, kind) = rest
+                    .split_once(' ')
+                    .expect("TYPE line must have '<metric> <type>'");
+                let expected = expected_types
+                    .get(name)
+                    .unwrap_or_else(|| panic!("unexpected metric in TYPE: {name}"));
+                assert_eq!(kind, *expected, "wrong TYPE for {name}");
+                assert!(
+                    saw_help.get(name).copied().unwrap_or(false),
+                    "# HELP must precede # TYPE for {name}"
+                );
+                saw_type.insert(name.to_string(), *expected);
+            } else {
+                let (name, raw_val) = line
+                    .split_once(' ')
+                    .unwrap_or_else(|| panic!("invalid metric line: {line}"));
+                let val: u64 = raw_val
+                    .parse()
+                    .unwrap_or_else(|e| panic!("non-integer metric value '{raw_val}': {e}"));
+                assert!(
+                    saw_type.contains_key(name),
+                    "# TYPE must precede sample for {name}"
+                );
+                values.insert(name.to_string(), val);
+            }
+        }
+
+        let mut out = HashMap::new();
+        for (name, kind) in expected_types {
+            let val = values
+                .get(name)
+                .copied()
+                .unwrap_or_else(|| panic!("missing sample for {name}"));
+            out.insert(name.to_string(), (kind, val));
+        }
+        out
+    }
+
+    fn make_single_node_state(engine: DatastoreEngine, state_file: std::path::PathBuf) -> Arc<DashboardState> {
+        let desc = FleetNodeDescriptor {
+            node_index: 0,
+            node_id: "odu-01".to_string(),
+            archetype: FleetNodeArchetype::RanOdu,
+            ssh_addr: "127.0.0.1:0".parse().unwrap(),
+            state_file,
+        };
+        let radio = Arc::new(Physics6gSubscriber::new());
+        let mut users = HashMap::new();
+        users.insert("smo".to_string(), "smopass".to_string());
+        users.insert("ops2".to_string(), "ops2pass".to_string());
+        DashboardState::new(vec![desc], vec![engine], vec![radio], &users)
+    }
+
+    #[tokio::test]
+    async fn render_prometheus_metrics_tracks_commits_mismatches_leases_and_replays() {
+        let dir = tempdir().unwrap();
+        let state_file = dir.path().join("state.json");
+        let engine = DatastoreEngine::open(&state_file, false).unwrap();
+        let state = make_single_node_state(engine.clone(), state_file);
+
+        // Initial metrics are zeroed and valid Prometheus 0.0.4 exposition
+        let initial = state.render_prometheus_metrics().await;
+        let parsed = parse_prometheus_exposition(&initial);
+        assert_eq!(parsed["o1_commits_total"], ("counter", 0));
+        assert_eq!(parsed["o1_txid_mismatch_total"], ("counter", 0));
+        assert_eq!(parsed["o1_lease_conflicts_total"], ("counter", 0));
+        assert_eq!(parsed["o1_replay_requests_total"], ("counter", 0));
+        assert_eq!(parsed["o1_active_leases"], ("gauge", 0));
+        assert_eq!(parsed["o1_notifications_total"], ("counter", 0));
+
+        let sid1 = engine.allocate_session_id().await.unwrap();
+        let sid2 = engine.allocate_session_id().await.unwrap();
+
+        // 1. Direct running edit + candidate/commit each increment o1_commits_total
+        engine
+            .edit_config_with_meta(
+                "running",
+                "cell-1",
+                "UNLOCKED",
+                "smo",
+                sid1,
+                None,
+                WriteMeta {
+                    tx_id: Some("tx-1".to_string()),
+                    writer_origin: WriterOrigin::SmoRapp,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        engine
+            .edit_config_with_meta(
+                "candidate",
+                "cell-1",
+                "LOCKED",
+                "smo",
+                sid1,
+                None,
+                WriteMeta {
+                    tx_id: Some("tx-2".to_string()),
+                    if_match: Some("tx-1".to_string()),
+                    writer_origin: WriterOrigin::SmoRapp,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        engine
+            .commit_with_meta(false, 600, None, None, "smo", sid1, None, WriteMeta::default())
+            .await
+            .unwrap();
+
+        // 2. Stale if-match on edit and on commit increment o1_txid_mismatch_total (not commits)
+        let edit_mismatch = engine
+            .edit_config_with_meta(
+                "running",
+                "cell-1",
+                "UNLOCKED",
+                "ops2",
+                sid2,
+                None,
+                WriteMeta {
+                    if_match: Some("tx-1".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(edit_mismatch.error_app_tag, Some("txid-mismatch"));
+
+        let commit_mismatch = engine
+            .commit_with_meta(
+                false,
+                600,
+                None,
+                None,
+                "ops2",
+                sid2,
+                None,
+                WriteMeta {
+                    if_match: Some("tx-stale".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(commit_mismatch.error_app_tag, Some("txid-mismatch"));
+
+        // 3. Active lease tracks gauge and blocks lower-priority write (o1_lease_conflicts_total)
+        engine
+            .acquire_lease(
+                "cell-1",
+                "sat-obc",
+                WriterOrigin::SatObcAutonomy,
+                90,
+                Duration::from_secs(120),
+            )
+            .await
+            .unwrap();
+        // Expired lease must NOT count toward o1_active_leases
+        let past_ms = Utc::now().timestamp_millis() - 10_000;
+        engine
+            .acquire_lease_at(
+                "cell-2",
+                "sat-obc",
+                WriterOrigin::SatObcAutonomy,
+                50,
+                Duration::from_secs(1),
+                past_ms,
+            )
+            .await
+            .unwrap();
+
+        let lease_err = engine
+            .edit_config_with_meta(
+                "running",
+                "cell-1",
+                "UNLOCKED",
+                "smo",
+                sid1,
+                None,
+                WriteMeta {
+                    writer_origin: WriterOrigin::SmoRapp,
+                    priority: Some(20),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(lease_err.error_app_tag, Some("lease-priority-conflict"));
+
+        // 4. <create-subscription> with <startTime> increments replay counter; without does not
+        let live_only_rpc = format!(
+            "<rpc xmlns=\"{NETCONF_BASE_NS}\" message-id=\"10\">\
+               <create-subscription xmlns=\"urn:ietf:params:xml:ns:netconf:notification:1.0\"/>\
+             </rpc>"
+        );
+        let live_out = handle_rpc(&live_only_rpc, &engine, "smo", sid1, None).await;
+        assert!(live_out.reply_xml.contains("<ok/>"));
+
+        let replay_rpc = format!(
+            "<rpc xmlns=\"{NETCONF_BASE_NS}\" message-id=\"11\">\
+               <create-subscription xmlns=\"urn:ietf:params:xml:ns:netconf:notification:1.0\">\
+                 <startTime>1970-01-01T00:00:00Z</startTime>\
+               </create-subscription>\
+             </rpc>"
+        );
+        let replay_out = handle_rpc(&replay_rpc, &engine, "smo", sid2, None).await;
+        assert!(replay_out.reply_xml.contains("<ok/>"));
+
+        let rendered = state.render_prometheus_metrics().await;
+        let metrics = parse_prometheus_exposition(&rendered);
+        assert_eq!(metrics["o1_commits_total"], ("counter", 2));
+        assert_eq!(metrics["o1_txid_mismatch_total"], ("counter", 2));
+        assert_eq!(metrics["o1_lease_conflicts_total"], ("counter", 1));
+        assert_eq!(metrics["o1_replay_requests_total"], ("counter", 1));
+        assert_eq!(metrics["o1_active_leases"], ("gauge", 1));
+        assert_eq!(metrics["o1_notifications_total"], ("counter", 2));
+
+        // Releasing the active lease drops o1_active_leases back to 0
+        assert!(engine
+            .release_lease("cell-1", "sat-obc", WriterOrigin::SatObcAutonomy, 0)
+            .await
+            .unwrap());
+        let after_release = parse_prometheus_exposition(&state.render_prometheus_metrics().await);
+        assert_eq!(after_release["o1_active_leases"], ("gauge", 0));
+    }
+
+    #[tokio::test]
+    async fn get_metrics_http_endpoint_returns_prometheus_content_type_and_counts() {
+        let dir = tempdir().unwrap();
+        let state_file = dir.path().join("http_metrics_state.json");
+        let engine = DatastoreEngine::open(&state_file, false).unwrap();
+        let sid = engine.allocate_session_id().await.unwrap();
+
+        engine
+            .edit_config_with_meta(
+                "running",
+                "cell-1",
+                "UNLOCKED",
+                "smo",
+                sid,
+                None,
+                WriteMeta {
+                    tx_id: Some("tx-http-1".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let _ = engine
+            .edit_config_with_meta(
+                "running",
+                "cell-1",
+                "LOCKED",
+                "smo",
+                sid,
+                None,
+                WriteMeta {
+                    if_match: Some("tx-wrong".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await;
+
+        let state = make_single_node_state(engine, state_file);
+        let (addr, jh) = spawn_fleet_dashboard("127.0.0.1:0", state).await.unwrap();
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        jh.abort();
+
+        let resp = String::from_utf8(raw).unwrap();
+        let (headers, body) = resp
+            .split_once("\r\n\r\n")
+            .expect("HTTP response must separate headers and body");
+        assert!(
+            headers.starts_with("HTTP/1.1 200 OK\r\n"),
+            "unexpected status line: {headers}"
+        );
+        assert!(
+            headers.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"),
+            "missing Prometheus Content-Type header: {headers}"
+        );
+
+        let metrics = parse_prometheus_exposition(body);
+        assert_eq!(metrics["o1_commits_total"], ("counter", 1));
+        assert_eq!(metrics["o1_txid_mismatch_total"], ("counter", 1));
+        assert_eq!(metrics["o1_notifications_total"], ("counter", 1));
+    }
+}
