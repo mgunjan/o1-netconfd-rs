@@ -1,0 +1,321 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/mgunjan/o1-netconfd-rs/blob/main/docs/southbound-v1.schema.json",
+  "title": "o1-netconfd-rs Southbound v1 NDJSON Wire Protocol",
+  "description": "Formal JSON Schema (Draft 2020-12) for the two-phase (validate -> apply / abort) AF_UNIX newline-delimited JSON (NDJSON) protocol spoken by `o1-netconfd-rs --southbound-sock` (`src/southbound.rs`).",
+  "oneOf": [
+    { "$ref": "#/$defs/WireSouthboundMsg" },
+    { "$ref": "#/$defs/WireSouthboundReply" }
+  ],
+  "$defs": {
+    "ManagedFunctionKind": {
+      "type": "string",
+      "description": "Supported 3GPP / O-RAN / 6G managed function types.",
+      "enum": [
+        "GNBCUCPFunction",
+        "GNBCUUPFunction",
+        "NRCellCU",
+        "NRCellDU",
+        "NTNFunction",
+        "ISACFunction"
+      ]
+    },
+    "AdministrativeState": {
+      "type": "string",
+      "enum": ["LOCKED", "UNLOCKED", "SHUTTINGDOWN"]
+    },
+    "OperationalState": {
+      "type": "string",
+      "enum": ["ENABLED", "DISABLED"]
+    },
+    "AvailabilityStatus": {
+      "type": "string",
+      "enum": ["IN_SERVICE", "OFF_LINE", "DEGRADED", "FAILED"]
+    },
+    "CellState": {
+      "type": "string",
+      "enum": ["IDLE", "INACTIVE", "ACTIVE"]
+    },
+    "OrbitType": {
+      "type": "string",
+      "enum": ["LEO", "MEO", "GEO"]
+    },
+    "BeamFootprintMode": {
+      "type": "string",
+      "enum": ["EARTH_FIXED", "QUASI_EARTH_FIXED", "MOVING"]
+    },
+    "SensingMode": {
+      "type": "string",
+      "enum": ["DISABLED", "MONOSTATIC", "BISTATIC"]
+    },
+    "FeederLinkState": {
+      "type": "string",
+      "enum": ["AOS_CONNECTED", "LOS_BLACKOUT"]
+    },
+    "SlicePmMetrics": {
+      "type": "object",
+      "description": "Per-S-NSSAI RAN slice performance metrics reported under NMDA `ds:operational` (`<slicePm>`).",
+      "additionalProperties": false,
+      "required": [
+        "snssai",
+        "dl_thp_mbps",
+        "ul_thp_mbps",
+        "ran_latency_ms",
+        "prb_used_pct",
+        "active_ues"
+      ],
+      "properties": {
+        "snssai": { "type": "string", "minLength": 1 },
+        "dl_thp_mbps": { "type": "string" },
+        "ul_thp_mbps": { "type": "string" },
+        "ran_latency_ms": { "type": "string" },
+        "prb_used_pct": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+        "active_ues": { "type": "integer", "minimum": 0, "maximum": 4294967295 }
+      }
+    },
+    "NtnOperationalTelemetry": {
+      "type": "object",
+      "description": "6G NTN orbital pass operational telemetry (`mgunjan-6g-ntn`).",
+      "additionalProperties": false,
+      "required": [
+        "feeder_link_state",
+        "elevation_deg",
+        "slant_range_km",
+        "rtt_ms",
+        "doppler_shift_hz",
+        "battery_soc_pct"
+      ],
+      "properties": {
+        "feeder_link_state": { "$ref": "#/$defs/FeederLinkState" },
+        "elevation_deg": { "type": "string" },
+        "slant_range_km": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+        "rtt_ms": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+        "doppler_shift_hz": { "type": "string" },
+        "battery_soc_pct": { "type": "integer", "minimum": 0, "maximum": 4294967295 }
+      }
+    },
+    "IsacOperationalTelemetry": {
+      "type": "object",
+      "description": "6G ISAC OFDM radar & comm-slice operational telemetry (`mgunjan-6g-isac`).",
+      "additionalProperties": false,
+      "required": [
+        "range_resolution_cm",
+        "velocity_resolution_cms",
+        "comm_dl_thp_mbps",
+        "tracked_targets"
+      ],
+      "properties": {
+        "range_resolution_cm": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+        "velocity_resolution_cms": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+        "comm_dl_thp_mbps": { "type": "string" },
+        "tracked_targets": { "type": "integer", "minimum": 0, "maximum": 4294967295 }
+      }
+    },
+    "OperationalStateEntry": {
+      "type": "object",
+      "description": "Updated RFC 8342 NMDA `ds:operational` entry returned by a plugin in `apply` replies.",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "id",
+        "operational_state",
+        "availability_status",
+        "cell_state",
+        "origin"
+      ],
+      "properties": {
+        "kind": { "$ref": "#/$defs/ManagedFunctionKind" },
+        "id": { "type": "string", "minLength": 1 },
+        "operational_state": { "$ref": "#/$defs/OperationalState" },
+        "availability_status": { "$ref": "#/$defs/AvailabilityStatus" },
+        "cell_state": { "$ref": "#/$defs/CellState" },
+        "origin": {
+          "type": "string",
+          "minLength": 1,
+          "examples": ["or:dynamic", "or:system"]
+        },
+        "slices": {
+          "type": "array",
+          "default": [],
+          "items": { "$ref": "#/$defs/SlicePmMetrics" }
+        },
+        "ntn": {
+          "anyOf": [
+            { "$ref": "#/$defs/NtnOperationalTelemetry" },
+            { "type": "null" }
+          ]
+        },
+        "isac": {
+          "anyOf": [
+            { "$ref": "#/$defs/IsacOperationalTelemetry" },
+            { "type": "null" }
+          ]
+        },
+        "last_error": { "type": ["string", "null"] }
+      }
+    },
+    "SouthboundChangeItem": {
+      "type": "object",
+      "description": "Single managed-object configuration change in a southbound transaction.",
+      "additionalProperties": false,
+      "required": ["kind", "id", "target_path"],
+      "properties": {
+        "kind": { "$ref": "#/$defs/ManagedFunctionKind" },
+        "id": { "type": "string", "minLength": 1 },
+        "target_path": { "type": "string", "minLength": 1 },
+        "administrative_state": {
+          "anyOf": [
+            { "$ref": "#/$defs/AdministrativeState" },
+            { "type": "null" }
+          ]
+        },
+        "rrm_policy_id": { "type": ["string", "null"] },
+        "orbit_type": {
+          "anyOf": [
+            { "$ref": "#/$defs/OrbitType" },
+            { "type": "null" }
+          ]
+        },
+        "altitude_km": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "min_elevation_deg": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "beam_footprint_mode": {
+          "anyOf": [
+            { "$ref": "#/$defs/BeamFootprintMode" },
+            { "type": "null" }
+          ]
+        },
+        "sensing_mode": {
+          "anyOf": [
+            { "$ref": "#/$defs/SensingMode" },
+            { "type": "null" }
+          ]
+        },
+        "bandwidth_mhz": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "carrier_freq_ghz": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "sensing_prb_budget_pct": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "maximum": 4294967295
+        }
+      }
+    },
+    "SouthboundTxRequest": {
+      "type": "object",
+      "description": "Transaction payload sent in `validate` and `apply` request frames.",
+      "additionalProperties": false,
+      "required": [
+        "tx_id",
+        "commit_seq",
+        "writer_principal",
+        "session_id",
+        "writer_origin",
+        "changes"
+      ],
+      "properties": {
+        "tx_id": { "type": "string", "minLength": 1 },
+        "commit_seq": { "type": "integer", "minimum": 0 },
+        "writer_principal": { "type": "string" },
+        "session_id": { "type": "integer", "minimum": 0 },
+        "writer_origin": {
+          "type": "string",
+          "examples": [
+            "o1-client",
+            "smo-rapp",
+            "server-rollback",
+            "e2-xapp",
+            "ran-controller",
+            "platform-controller",
+            "sat-obc",
+            "isac-scheduler"
+          ]
+        },
+        "changes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/SouthboundChangeItem" }
+        }
+      }
+    },
+    "ValidateRequest": {
+      "type": "object",
+      "description": "Phase 1 request frame sent before durable `redb` commit.",
+      "additionalProperties": false,
+      "required": ["phase", "request"],
+      "properties": {
+        "phase": { "const": "validate" },
+        "request": { "$ref": "#/$defs/SouthboundTxRequest" }
+      }
+    },
+    "ApplyRequest": {
+      "type": "object",
+      "description": "Phase 2 request frame sent after durable `redb` commit.",
+      "additionalProperties": false,
+      "required": ["phase", "request"],
+      "properties": {
+        "phase": { "const": "apply" },
+        "request": { "$ref": "#/$defs/SouthboundTxRequest" }
+      }
+    },
+    "AbortRequest": {
+      "type": "object",
+      "description": "Phase 3 abort frame sent when `validate` rejects or `redb` persistence fails.",
+      "additionalProperties": false,
+      "required": ["phase", "tx_id", "reason"],
+      "properties": {
+        "phase": { "const": "abort" },
+        "tx_id": { "type": "string", "minLength": 1 },
+        "reason": { "type": "string" }
+      }
+    },
+    "WireSouthboundMsg": {
+      "description": "Request frame sent from `o1-netconfd-rs` to the southbound Unix-socket plugin (`WireSouthboundMsg`).",
+      "oneOf": [
+        { "$ref": "#/$defs/ValidateRequest" },
+        { "$ref": "#/$defs/ApplyRequest" },
+        { "$ref": "#/$defs/AbortRequest" }
+      ]
+    },
+    "WireSouthboundReply": {
+      "type": "object",
+      "description": "Response frame returned by the southbound plugin (`WireSouthboundReply`).",
+      "additionalProperties": false,
+      "required": ["ok"],
+      "properties": {
+        "ok": { "type": "boolean" },
+        "error": { "type": ["string", "null"] },
+        "operational": {
+          "type": "array",
+          "default": [],
+          "items": { "$ref": "#/$defs/OperationalStateEntry" }
+        }
+      }
+    },
+    "ValidateResponse": {
+      "description": "Response frame for a `validate` request. Returning `ok: false` aborts the commit before `redb` persistence.",
+      "allOf": [{ "$ref": "#/$defs/WireSouthboundReply" }]
+    },
+    "ApplyResponse": {
+      "description": "Response frame for an `apply` request. Returns updated `operational` entries on success, or `ok: false` to mark affected objects DEGRADED/FAILED in `ds:operational`.",
+      "allOf": [{ "$ref": "#/$defs/WireSouthboundReply" }]
+    },
+    "AbortResponse": {
+      "description": "Response frame acknowledging an `abort` request.",
+      "allOf": [{ "$ref": "#/$defs/WireSouthboundReply" }]
+    }
+  }
+}
